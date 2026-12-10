@@ -1,0 +1,5 @@
+[deps]
+GEMS = "be47d99e-7859-414d-a902-bf4cb6b83c8a"
+
+[sources]
+GEMS = {path = ".."}

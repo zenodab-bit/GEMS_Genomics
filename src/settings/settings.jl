@@ -6,6 +6,7 @@ export Setting, Geolocated, IndividualSetting, ContainerSetting
 export GlobalSetting, Household, Municipality, Setting
 export SchoolComplex, School, SchoolYear, SchoolClass
 export Department, Office, WorkplaceSite, Workplace
+export TemporarySetting, NightClub, Shop # .zdb
 export settingchar, settingstring
 export contact_sampling_method, contact_sampling_method!
 export add!, remove!
@@ -37,6 +38,12 @@ abstract type Geolocated <: IndividualSetting end
 Supertype for all simulation settings which act as containers of settings.
 """
 abstract type ContainerSetting <: Setting end
+
+# .zdb
+"""
+Supertype for all simulation settings which are not always happening and have different people each time. 
+"""
+abstract type TemporarySetting <: Geolocated end
 
 ###
 ### GLOBALSETTING
@@ -524,6 +531,98 @@ o2 = Office(id = 2, individuals = [i1, i2, i3])
     # if closed, no contacts can happen here
     isopen::Bool = true
 end
+
+### Extra settings .zdb
+"""
+    NightClub <: Geolocated    
+
+Represents an NightClub in the simulation.
+
+# Instantiation
+
+The instantiation requires at least an `id` that be supplied
+as a keyword argument. All other fields are optional parameters.
+
+```julia
+o1 = NightClub(id = 1)
+o2 = NightClub(id = 2, individuals = [i1, i2, i3])
+```
+
+# Parameters
+
+- `id::Int32`: Unique identifier of the NightClub.
+- `individuals::Vector{Individual} = []` *(optional)*: List of individuals associated with this NightClub
+- `last_infectious::Int16 = -1` *(optional)*: The last simulation tick when an infectious individual was present
+- `contact_sampling_method::ContactSamplingMethod = ContactparameterSampling(0)` *(optional)*:
+    Sampling Method, defining how contacts are drawn
+- `ags::AGS = AGS()` *(optional)*: The Amtlicher Gemeindeschlüssel (AGS) of the NightClub
+- `lon::Float32 = NaN` *(optional)*: Longitude of the NightClub
+- `lat::Float32 = NaN` *(optional)*: Latitude of the NightClub
+- `isactive::Bool = false` *(optional)*: Whether the NightClub is active in the simulation
+- `isopen::Bool = true` *(optional)*: Whether the setting is open for contacts
+"""
+@with_kw mutable struct NightClub <: TemporarySetting
+    id::Int32 # 4 bytes
+    individuals::Vector{Individual} = Vector{Individual}() # 40 + n*8 bytes
+    last_infectious::Int16 = -1 # 2 bytes
+    contact_sampling_method::ContactSamplingMethod = ContactparameterSampling(0)
+    ags::AGS= AGS() # 4 bytes
+    lon::Float32 = NaN # 4 bytes
+    lat::Float32 = NaN # 4 bytes
+
+
+    # active settings approach
+    isactive::Threads.Atomic{Bool} = Threads.Atomic{Bool}(false)
+
+    # if closed, no contacts can happen here
+    isopen::Bool = true
+end
+
+"""
+    Shop <: TemporarySetting
+
+Represents a shop in the simulation. Attendees change every day (see `enter!`, `clear!`).
+
+# Instantiation
+
+The instantiation requires at least an `id` that be supplied
+as a keyword argument. All other fields are optional parameters.
+
+```julia
+s1 = Shop(id = 1)
+s2 = Shop(id = 2, individuals = [i1, i2, i3])
+```
+
+# Parameters
+
+- `id::Int32`: Unique identifier of the Shop.
+- `individuals::Vector{Individual} = []` *(optional)*: List of individuals currently in this Shop
+- `last_infectious::Int16 = -1` *(optional)*: The last simulation tick when an infectious individual was present
+- `contact_sampling_method::ContactSamplingMethod = ContactparameterSampling(0)` *(optional)*:
+    Sampling Method, defining how contacts are drawn
+- `ags::AGS = AGS()` *(optional)*: The Amtlicher Gemeindeschluessel (AGS) of the Shop
+- `lon::Float32 = NaN` *(optional)*: Longitude of the Shop
+- `lat::Float32 = NaN` *(optional)*: Latitude of the Shop
+- `isactive::Bool = false` *(optional)*: Whether the Shop is active in the simulation
+- `isopen::Bool = true` *(optional)*: Whether the setting is open for contacts
+"""
+@with_kw mutable struct Shop <: TemporarySetting # .zdb
+    id::Int32 # 4 bytes
+    individuals::Vector{Individual} = Vector{Individual}() # 40 + n*8 bytes
+    last_infectious::Int16 = -1 # 2 bytes
+    contact_sampling_method::ContactSamplingMethod = ContactparameterSampling(0)
+    ags::AGS= AGS() # 4 bytes
+    lon::Float32 = NaN # 4 bytes
+    lat::Float32 = NaN # 4 bytes
+
+
+    # active settings approach
+    isactive::Threads.Atomic{Bool} = Threads.Atomic{Bool}(false)
+
+    # if closed, no contacts can happen here
+    isopen::Bool = true
+end
+
 ###
 ### SETTING UTILS
 ###
@@ -569,6 +668,12 @@ end
 function settingchar(workplaceSite::WorkplaceSite)::Char
     return 'p'
 end
+function settingchar(nightclub::NightClub)::Char # .zdb
+    return 'n'
+end
+function settingchar(shop::Shop)::Char # .zdb
+    return 'k'
+end
 """
     settingstring(c::Char)
 
@@ -598,6 +703,10 @@ function settingstring(c::Char)::String
         return "Municipality"
     elseif c == 'g'
         return "GlobalSetting"
+    elseif c == 'n'                         # .zdb
+        return "NightClub"
+    elseif c == 'k'                         # .zdb
+        return "Shop"
     else
         return "Unknown"
     end

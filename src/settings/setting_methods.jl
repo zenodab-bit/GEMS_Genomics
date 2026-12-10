@@ -639,3 +639,43 @@ function activate!(setting::Setting, sim::Simulation)
         activate!(parent_setting, sim)
     end
 end
+
+
+
+### TEMPORARY SETTINGS .zdb
+export enter!, clear!, clear_temporary_settings!  # .zdb
+
+"""
+    enter!(s::TemporarySetting, inds, sim::Simulation)
+
+Adds `inds` to the attendees of `s` and activates it if any attendee is infected.
+"""
+function enter!(s::TemporarySetting, inds::AbstractVector{Individual}, sim::Simulation)  # .zdb
+    append!(s.individuals, inds)
+    any(infected, s.individuals) && activate!(s, sim)
+    return nothing
+end
+
+"""
+    clear!(s::TemporarySetting)
+
+Removes all attendees from `s` and deactivates it.
+"""
+function clear!(s::TemporarySetting)  # .zdb
+    empty!(s.individuals)
+    deactivate!(s)
+    return nothing
+end
+
+"""
+    clear_temporary_settings!(sim::Simulation)
+
+Clears every setting of every `TemporarySetting` type.
+"""
+function clear_temporary_settings!(sim::Simulation)  # .zdb
+    for (T, vec) in settingscontainer(sim).settings
+        T <: TemporarySetting || continue
+        foreach(clear!, vec)
+    end
+    return nothing
+end

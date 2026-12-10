@@ -4,7 +4,7 @@
 export SettingsContainer
 export add!, get, setting, settings
 export settingtypes, foreach_setting_vector, add_type!, add_types!
-export municipalities, households, schoolclasses, schoolyears, schools, schoolcomplexes, offices, departments, workplaces, workplacesites 
+export municipalities, households, schoolclasses, schoolyears, schools, schoolcomplexes, offices, departments, workplaces, workplacesites
 
 """
     SettingsContainer
@@ -70,7 +70,9 @@ const BUILTIN_SETTING_TYPES = (
     Household,
     SchoolClass, SchoolYear, School, SchoolComplex,
     Office, Department, Workplace, WorkplaceSite,
-    Municipality, GlobalSetting
+    Municipality, GlobalSetting,
+    NightClub, # .zdb
+    Shop # .zdb
 )
 
 """
