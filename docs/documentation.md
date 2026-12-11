@@ -1,0 +1,137 @@
+# GEMS Genomics documentation
+
+As of 2026-12-11. Online version: https://claude.ai/artifact/Eqwy6EhWxqUYFpapqbXx5n
+
+GEMS_Genomics runs GEMS 1.5.0 on a Düsseldorf-only population, adds venues whose attendees change every day (nightclubs, shops), and traces contacts after the run without isolating anyone. This is a log in date order: when something changes, a new dated entry is added and older entries stay as they were.
+
+## 2026-12-08: Starting point
+
+**Decision:** build on the latest official GEMS release, 1.5.0, rather than the older 0.7.0 fork used in the hospital project. The project is a fork of GEMS, so later official releases can still be merged in.
+
+## 2026-12-08: Düsseldorf population
+
+The simulation uses only the people who live in Düsseldorf, cut out of the GEMS population for North Rhine-Westphalia (18.6 million people). The cut keeps 331,092 households and 613,918 people, plus the offices and school classes these people belong to. It is built once by a setup script and saved locally as population "DUS".
+
+**Decision:** simulate Düsseldorf residents only, to keep runs small and fast. The price is that people who live elsewhere but work or study in the city are missing.
+
+The cut has a commuter problem in both directions, because the rest of NRW is left out:
+
+|  | Work (office) | School (class) |
+| --- | --- | --- |
+| Düsseldorf residents going outside the city | 89,881 of 270,667 residents with an office (33%) | 44,698 of 131,603 resident pupils (34%) |
+| Non-residents coming into the city (missing from the simulation) | 216,853 of 397,639 people in Düsseldorf offices (55%) | 18,093 of 104,998 pupils in Düsseldorf classes (17%) |
+
+Because of the missing non-residents, 11 of 15,597 Düsseldorf offices and 287 of 4,255 classes are left with no members and drop out entirely.
+
+1. **Residents working or studying outside**: their offices and classes outside the city are kept, but contain only Düsseldorf residents. A switch in the script can drop these settings instead.
+2. **In-commuters missing**: more than half the people working in Düsseldorf offices live elsewhere and are not simulated. Offices therefore stay but are thinned out, so contact and transmission at work are likely underestimated.
+3. **Pupils**: 34% of resident pupils sit in a class outside the city, which seems high and may be a quirk of how the GEMS population was generated.
+
+Counts were taken from the NRW data (version 3.2) on 2026-12-10. No location values were missing. With the default GEMS settings, Düsseldorf behaves like a stock GEMS city: about 3.5% infected by day 10.
+
+## 2026-12-08: First venue type, NightClub
+
+The stock GEMS settings (households, school classes, offices) have fixed members. Nightclubs need the opposite: a different crowd every night, and closed on most days. So a new family of settings was added to the GEMS core, called temporary settings. Their members are emptied and refilled every day, and a venue only spreads infection on days when an infected person is inside.
+
+**Decision:** model venues as temporary settings with members that change every day, rather than as fixed settings. This makes it possible to add more venue types the same way later.
+
+NightClub was the first such type. Each day, people are drawn to go out based on their age, and each goer is placed in one of the clubs. In a first 10-day Düsseldorf run, 78 infections happened in clubs.
+
+All changes to the GEMS core are marked `# .zdb` so they can be found later.
+
+## 2026-12-09: Venue machinery and a second type, Shop
+
+The nightclub code was made general so that any number of venue types can be added in the same way. The work is split into two parts:
+
+1. **Decisions** (one config file): which venue types exist, how many venues there are, how many contacts happen inside, and who goes when. The chance of going depends on age, sex and weekday.
+2. **Machinery** (one code file): builds the venues, fills them every day after the infection step, and records who was in which venue on which day. It should rarely need changes.
+
+Shop was added as the second type. Current setup, with all attendance numbers still placeholders:
+
+| Venue type | Venues | Who goes | Open |
+| --- | --- | --- | --- |
+| NightClub | 20 clubs of different size and popularity, listed in a table | adults 18 to 50, mostly 18 to 25 | Thursday (half), Friday, Saturday |
+| Shop | 200 identical shops | everyone 14 and older | Monday to Saturday, busiest Saturday |
+
+A person decides separately for each venue type, so the same person can visit a club and a shop on the same day. When venues are full, the remaining goers stay home.
+
+The run length and the random seed now come from the GEMS config file, and all venue draws use the simulation's own random generator, so a run with the same seed can be repeated exactly. Each run is saved to its own dated folder: the infection log, the venue visits and basic run info.
+
+**Decision:** the concert (multi-event) model is not moved to this setup yet. The current paper stays on GEMS 1.1.2, and the redo with this venue approach comes after it.
+
+## 2026-12-09: Contact tracing after the run
+
+Contact tracing runs after the simulation, on a saved run. It asks who tracing would have reached, and isolates nobody, so the epidemic itself is never changed. Because it is separate, the same run can be traced again later with different settings. Tracing has its own random seed.
+
+**Decisions:** tracing runs after the simulation, isolates nobody and needs no change to the GEMS core. Simulating and tracing are separate steps, so a saved run can be traced again days later.
+
+How it works:
+
+1. **Detection**: people with symptoms are detected with a set chance, a fixed number of days after their symptoms start. People without symptoms are never detected.
+2. **Two directions**: for each detected case, tracing looks backward (who might have infected them) and forward (whom they met while infectious), within a set number of days.
+3. **Contacts**: in households, school classes and offices, contacts are drawn the same way GEMS draws them during the simulation. In venues, either everyone who was there that day counts, or contacts are drawn the same way.
+4. **Real transmissions**: any infection that actually happened between the case and someone else in that window is always included.
+5. **Success**: each contact is traced with a chance that depends on the setting type.
+6. **Chains**: optionally, traced contacts who turn out to be infected are traced in turn, up to a set depth. Currently depth 1, so only detected cases are traced.
+
+**Decisions:** only detected cases start tracing; tracing looks both backward and forward; depth stays at 1 for now, but chains are already possible; success chances are set per setting type; no time decay of contacts yet.
+
+The result is a table with one row per contact found. Each row says where and when the two people met, in which direction, whether the contact was infected, whether this was a real transmission, and whether tracing reached them. Current settings are placeholders: every case detected, a 2-day delay, 14 days looked back, and every contact traced.
+
+## 2026-12-11: Moving to the GEMS activity plans version
+
+The GEMS team is preparing a new version built around activity plans, planned for release in January 2027. It already does much of what this project had added by hand: a person can belong to several settings of the same type, new setting types can be defined outside the core, members can be added and removed while a run is going, and contact numbers can be scaled per setting.
+
+**Decision:** move the project to this version. New settings such as venues can then be built on top of GEMS without changing the main GEMS code, which also makes future GEMS updates easier to take in.
+
+The work continues in a new folder, GEMS_AP, a second copy of the same repository on its own test branch, with the same layout as before. It uses the version as tested at commit 4bedb6d, and the Düsseldorf population loads in it unchanged. The first step is to port the venues until everything that worked before, except tracing, works again. Tracing will be reworked afterwards. The previous folder, GEMS_Genomics, stays as it is for reference.
+
+**Decision:** venues are still created by our own scripts from the venue table, after the population is built, and their properties (location, popularity, capacity, contacts) stay in our scripts rather than in the GEMS config file. The reasons:
+
+1. GEMS only creates a setting that has members when the simulation is built, and renumbers it. Venues start empty and get different visitors every day, so they cannot come from the population or a membership file.
+2. Giving every possible visitor a switched-off membership in every venue would be too large (about 2 million memberships for 20 clubs, about 100 million for 200 shops), and GEMS allows at most 127 memberships per person.
+3. GEMS has no place for custom venue properties such as popularity or capacity, and a config section may not apply to venues that do not exist yet when the simulation is built.
+4. Keeping venues out of the population means changing a venue never needs a new population file.
+
+The downside is that adding settings after the build is not a documented GEMS path, so the first test run of the ported venues has to confirm it works. If it does not, each venue can get one placeholder member at build time instead.
+
+### Venues ported and tested
+
+NightClub and Shop are now defined in our own scripts instead of the GEMS source, so GEMS itself is unmodified. Each venue keeps its own name, popularity, capacity and location. Visitors are added and removed every day through GEMS's own membership functions. A venue no longer needs to be switched on when an infected person enters, because the new GEMS spreads infection from each infectious person. Who goes where and when is unchanged.
+
+## 2026-12-11: Contact log and day-by-day tracing
+
+This replaces the tracing approach of 2026-12-09, which stays above for reference. Tracing no longer redraws contacts after the run. It reads a log of the contacts that actually happened, and it works one day at a time, using only what would be known on that day.
+
+### Contact log
+
+Every contact an infectious person makes during the run is saved: who met whom, on which day, in which setting, and whether it led to an infection.
+
+**Decision:** log only the contacts of infectious people. GEMS only draws contacts for infectious people, so logging everyone's contacts is not possible. Tracing works without meetings between two non-infectious people, but they would make it more realistic (more people traced and testing negative, more links marked unknown because of multiple sources; see the known limitations below). Writing the log needs a small hook in the GEMS core: it records each contact at the moment GEMS draws it. The hook does not filter anyone out; contacts of non-infectious people are missing only because GEMS never draws them. The hook is marked `# .zdb` and stays off unless a script switches it on.
+
+**Decision:** switch off GEMS's contact prethinning. With it on, GEMS draws only about 1 in 5 contacts (those that could transmit) to save time, so the rest never exist and cannot be logged. With it off, the epidemic is the same in distribution but uses other random draws, and runs are slower.
+
+**Decision:** save the log as a CSV file for now. If full-year runs get too big (about 40 rows per case, around 20 million rows and 1 GB for a whole epidemic), switch to a binary format.
+
+### How tracing works now
+
+**Decision:** the tracer only sees undirected meetings: a day, two people and a setting. It does not see who was infectious or who infected whom, just as real contact tracers do not. The true infectors are used only at the end, to check how well tracing did.
+
+**Decision:** tracing runs day by day and only uses what is known on that day. It is written so that it can later run inside the simulation and support interventions such as isolation or quarantine.
+
+1. **Finding cases**: tracing starts when a person is found. For now this is a placeholder: people with symptoms are found with a set chance and delay. Better ways to find cases, including testing people without symptoms, come later.
+2. **Look-back**: one look-back window per found person (default 10 days), like a real interview. Separate backward and forward windows would need the direction of infection, which the tracer does not know.
+3. **Finding contacts**: each meeting is found with a chance that depends on the setting type. Larger settings (department, school, ...) use the chance of their smallest level (office, school class). Municipality is 0 by default.
+4. **Testing**: people who are found are tested after a delay, and the test is perfect (anyone infected at any point counts as positive). Delays can be fractions of a day and add up along a chain; the day is rounded down.
+5. **Linking cases**: each person's "sick time" is their symptom onset if it has happened, otherwise their first positive test. Of two people who met, the one who got sick first is taken as the infector, if they met between 0 and 7 days before the other person's sick time. Either person can come out as the infector.
+6. **Unknown links**: a link is marked unknown when both got sick at the same time (direction unclear) or when a second, different possible source exists (multiple sources).
+7. **Chains**: positive contacts are traced in turn, up to a maximum depth (default 3).
+
+### Known limitations
+
+1. The log only contains meetings where one side was infectious, so tracing sees too few negative contacts, and "multiple sources" is underestimated.
+2. Open: if the same two people meet in several setting levels on the same day, this counts as several meetings and gives extra chances to be found. These may be merged later.
+
+### First test
+
+In a 10-day Düsseldorf run, 152,704 contacts were logged. Starting from 1,535 detected cases, tracing reached 20,668 people, of whom 8,283 tested positive. 51% of the positives got an inferred infector, and 78% of those were correct. 31% were marked unknown because of multiple sources.

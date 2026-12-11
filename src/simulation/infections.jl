@@ -6,6 +6,11 @@ export infect!
 ### Spreads each infectious individual's infections in the settings they belong to
 ###
 
+# .zdb Optional callback for every contact an infectious individual makes, e.g. to log them
+# (Scripts/contacts.jl): `hook(infectious, contact, setting, tick, infected::Bool)`. `nothing` = off.
+# Called from the spreading threads. With transmission prethinning on, only the kept contacts are seen.
+const CONTACT_HOOK = Ref{Any}(nothing)  # .zdb
+
 """
     spread_infections!(sim::Simulation)
 
@@ -131,8 +136,10 @@ function _spread_in!(setting::Setting, frame_pos::Int, ind::Individual, sim::Sim
 
     # every contact passed `can_be_contacted` when it was sampled
     type_rank = _type_rank(cntnr, typeof(setting))
+    hook = CONTACT_HOOK[]  # .zdb
     for c in contacts
-        _try_to_infect!(ind, c, sim, setting, bounds, thin, Int32(frame_pos), type_rank)
+        hit = _try_to_infect!(ind, c, sim, setting, bounds, thin, Int32(frame_pos), type_rank)  # .zdb
+        hook === nothing || hook(ind, c, setting, current_tick, hit)  # .zdb
     end
     return nothing
 end

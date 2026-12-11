@@ -1,339 +1,394 @@
-# Post-hoc contact tracing (no isolation): after a run, finds who tracing would have reached.
-# Reads the infection log and the venue visits (venues.jl); never changes the simulation.
-# User decisions: TRACING in trace_run.jl. Saving a run and tracing it later: save_run / trace_saved_run.
+# Contact tracing (no isolation) on the contact log of a run (contacts.jl).
+# Never changes the simulation. User decisions: TRACING in trace_run.jl (TracingSpec below).
 #
-# For each detected infection (the index), looks at two windows before the detection tick D:
-# - backward: from D - lookback to just before the index became infectious (who infected them, who else was there)
-# - forward:  from infectiousness onset (or D - lookback) to D - 1 (who they met while infectious)
-# Contacts in each traced setting type are re-drawn per tick with the setting's own contact sampling,
-# as GEMS's tracing measures do. Built-in settings use the person's memberships; venues
-# (TemporarySetting types) use the attendees of that day from the visits. True transmissions in the
-# window are always added. Each contact is then traced with the success probability of its setting type.
+# The tracer works day by day and only uses what is known on that day:
+# 1. A person A is found (for now: symptomatic cases, detected with `detect_prob` after `detect_delay`).
+# 2. A's meetings from (day - window) to today are listed. Meetings are undirected: the tracer does
+#    not see who was infectious or who infected whom.
+# 3. Each meeting is found with the probability of its setting type (container levels such as
+#    Department or School use the probability of their leaf type, Office or SchoolClass).
+# 4. Each found person B is tested (perfectly) at A's time + `check_delay` (fractions add up along a
+#    chain; the day is the time rounded down).
+# 5. If B is positive, the link is judged on "sick times" (symptom onset if it has happened, else the
+#    first positive test): whoever got sick first is the inferred infector, if they met at most
+#    `max_incubation` and at least `min_incubation` days before the infectee's sick time. Equal sick
+#    times give "unknown: direction"; a second, different source gives "unknown: multiple_sources".
+# 6. Every newly positive person is traced in turn, up to `max_depth` steps from a found case.
+#
+# Written as `trace_day!(state, day)` so the same code can later run inside the simulation
+# (daily hook) and act on its results (isolation, quarantine).
 
 """
     TracingSpec
 
 All user decisions for contact tracing.
 
-- `settings`: setting type => chance that a contact there is traced. Only these types are traced.
-  Use the smallest level people actually meet (SchoolClass, Office), not containers (School, Workplace).
-- `detect_prob`: chance that a symptomatic infection is detected (asymptomatic ones never are)
-- `detect_delay`: days from symptom onset to detection; tracing happens on that tick
-- `lookback`: days looked back from detection, in both directions
-- `venue_contacts`: `:redrawn` (re-drawn with the venue's contact sampling) or `:all` (everyone in the venue that day)
-- `max_depth`: 1 traces detected cases only; with more, traced infected contacts are traced in turn
-  on the same tick, up to this many steps from a detected case
+- `settings`: leaf setting type => chance that a meeting there is found (Household, Office,
+  SchoolClass, Municipality, NightClub, Shop, ...). Container levels inherit from their leaf type.
+  Types not listed are never found.
+- `window`: days looked back from the day a person is traced
+- `max_incubation`: a meeting more than this many days before the infectee's sick time is no link
+- `min_incubation`: a meeting must be at least this many days before the infectee's sick time
+- `check_delay`: days from tracing A to testing the people found (fractions allowed)
+- `max_depth`: steps from a found case; 1 = test the contacts of found cases, but trace no further
+- `detect_prob`, `detect_delay`: placeholder starting points: a symptomatic case is found with
+  `detect_prob`, `detect_delay` days after symptom onset (fractions allowed)
 - `seed`: seed of tracing's own RNG
 """
 Base.@kwdef struct TracingSpec
     settings::Dict{DataType, Float64}
+    window::Int = 10
+    max_incubation::Int = 7
+    min_incubation::Int = 0
+    check_delay::Float64 = 1.0
+    max_depth::Int = 3
     detect_prob::Float64 = 1.0
-    detect_delay::Int = 2
-    lookback::Int = 14
-    venue_contacts::Symbol = :redrawn
-    max_depth::Int = 1
+    detect_delay::Float64 = 2.0
     seed::Int = 1
 end
 
-"""
-    VisitIndex
+###
+### MEETINGS: the undirected view of the contact log
+###
 
-Lookups on `VenueVisits`: the visit rows of each person, and the rows of each
-`(type, tick, venue_id)` (visits come grouped by tick, type and venue).
 """
-struct VisitIndex
-    visits::VenueVisits
-    by_person::Dict{Int32, Vector{Int}}
-    groups::Dict{Tuple{Symbol, Int16, Int32}, UnitRange{Int}}
-end
+    Meeting
 
-function VisitIndex(v::VenueVisits)
-    by_person = Dict{Int32, Vector{Int}}()
-    groups = Dict{Tuple{Symbol, Int16, Int32}, UnitRange{Int}}()
-    n = length(v)
-    start = 1
-    for k in 1:n
-        push!(get!(Vector{Int}, by_person, v.person_id[k]), k)
-        key = (v.type[k], v.tick[k], v.venue_id[k])
-        if k == n || (v.type[k + 1], v.tick[k + 1], v.venue_id[k + 1]) != key
-            haskey(groups, key) && error("visits are not grouped by tick, type and venue")
-            groups[key] = start:k
-            start = k + 1
-        end
-    end
-    return VisitIndex(v, by_person, groups)
+`other` was met on `tick` in the setting `setting_type` (log char) / `setting_id`.
+"""
+struct Meeting
+    tick::Int16
+    other::Int32
+    setting_type::Char
+    setting_id::Int32
 end
 
 """
-    venue_of(ix, person, type, t)
+    meeting_index(contacts) -> Dict{Int32, Vector{Meeting}}
 
-Id of the venue of `type` that `person` attended at tick `t`, or 0 if none.
+Turns logged contacts (contacts.csv) into meetings per person, without direction or infection
+flag. A pair met twice in the same setting on the same tick (both directions, or drawn twice)
+counts once. Each person's meetings are sorted by tick.
 """
-function venue_of(ix::VisitIndex, person::Int32, type::Symbol, t::Int16)
-    for k in get(ix.by_person, person, Int[])
-        ix.visits.tick[k] == t && ix.visits.type[k] == type && return ix.visits.venue_id[k]
+function meeting_index(contacts)
+    a = Int32.(contacts.id_infectious)
+    b = Int32.(contacts.id_contact)
+    rows = [(Int16(contacts.tick[k]), min(a[k], b[k]), max(a[k], b[k]), _char(contacts.setting_type[k]),
+             Int32(contacts.setting_id[k])) for k in eachindex(a)]
+    unique!(sort!(rows))
+    ix = Dict{Int32, Vector{Meeting}}()
+    for (t, p, q, ch, sid) in rows
+        p == q && continue
+        push!(get!(Vector{Meeting}, ix, p), Meeting(t, q, ch, sid))
+        push!(get!(Vector{Meeting}, ix, q), Meeting(t, p, ch, sid))
     end
-    return Int32(0)
+    return ix
+end
+
+_char(c::Char) = c
+_char(c::AbstractString) = only(c)
+
+###
+### FINDING PROBABILITIES PER LOG CHAR
+###
+
+# log chars of the built-in setting types (GEMS settingchar); custom types are in GEMS.SETTING_TYPE_CHARS
+const BUILTIN_TYPE_CHARS = Dict{DataType, Char}(
+    Household => 'h', Municipality => 'm', GEMS.School => 's', GEMS.Workplace => 'w',
+    GlobalSetting => 'g', SchoolClass => 'c', GEMS.SchoolComplex => 'x', GEMS.SchoolYear => 'y',
+    GEMS.Department => 'd', Office => 'o', GEMS.WorkplaceSite => 'p')
+
+_leaf(T) = T <: GEMS.ContainerSetting ? GEMS._leaf_type(T) : T
+
+"""
+    find_prob_by_char(spec) -> Dict{Char, Float64}
+
+The chance to find a meeting, per log char; container levels get their leaf type's chance.
+"""
+function find_prob_by_char(spec::TracingSpec)
+    for T in keys(spec.settings)
+        _leaf(T) === T || @warn "Tracing: $(T) is a container level; use its leaf type $(_leaf(T)) instead (ignored)"
+    end
+    probs = Dict{Char, Float64}()
+    for (T, ch) in merge(BUILTIN_TYPE_CHARS, GEMS.SETTING_TYPE_CHARS)
+        probs[ch] = get(spec.settings, _leaf(T), 0.0)
+    end
+    return probs
+end
+
+###
+### TRACING STATE
+###
+
+# what the infection log says about a person (first infection only)
+struct InfectionInfo
+    tick::Int16          # infection tick
+    onset::Int16         # symptom onset, -1 if none
+    infector::Int32      # true infector, -1 for seeds
+    setting_type::Char   # true infection setting
+end
+
+# what tracing knows about a person it reached
+mutable struct Traced
+    found_via::Symbol    # :detected or :traced (first time reached)
+    first_check::Float64
+    depth::Int           # steps from a found case when they tested positive (or first check)
+    checks::Int
+    positive::Bool
+    pos_time::Float64    # time of the first positive test, NaN if never
+    traced::Bool         # own meetings traced
+    infector::Int32      # inferred infector, -1 if none
+    unknown::String      # "", "direction" or "multiple_sources"
+end
+
+# a test to do: `person` at `time`, found by `finder` (-1 = detected) who met them on `days`
+struct CheckEvent
+    time::Float64
+    person::Int32
+    depth::Int
+    finder::Int32
+    days::Vector{Int16}
+    via::Symbol
 end
 
 """
-    attendee_ids(ix, type, t, venue_id)
+    TracingState
 
-Ids of everyone in venue `venue_id` of `type` at tick `t`.
+Everything tracing needs and has found so far. Build with `TracingState(spec, contacts, infections)`,
+then call `trace_day!` for each day in order.
 """
-attendee_ids(ix::VisitIndex, type::Symbol, t::Int16, venue_id::Int32) =
-    ix.visits.person_id[ix.groups[(type, t, venue_id)]]
-
-"""
-    InfectionIndex
-
-The infection log with its rows grouped by infectee (`id_b`) and by infecter (`id_a`).
-"""
-struct InfectionIndex
-    df::GEMS.DataFrames.DataFrame
-    by_infectee::Dict{Int32, Vector{Int}}
-    by_infecter::Dict{Int32, Vector{Int}}
+struct TracingState
+    spec::TracingSpec
+    meetings::Dict{Int32, Vector{Meeting}}
+    info::Dict{Int32, InfectionInfo}
+    probs::Dict{Char, Float64}
+    rng::GEMS.Random.Xoshiro
+    events::Vector{CheckEvent}       # sorted by (time, person, finder)
+    people::Dict{Int32, Traced}
 end
 
-function InfectionIndex(df)
-    by_b = Dict{Int32, Vector{Int}}()
-    by_a = Dict{Int32, Vector{Int}}()
-    for r in 1:GEMS.DataFrames.nrow(df)
-        push!(get!(Vector{Int}, by_b, Int32(df.id_b[r])), r)
-        df.id_a[r] > 0 && push!(get!(Vector{Int}, by_a, Int32(df.id_a[r])), r)
+function TracingState(spec::TracingSpec, contacts, infections)
+    info = Dict{Int32, InfectionInfo}()
+    order = sortperm(collect(zip(infections.tick, infections.id_b)))
+    repeats = 0
+    for r in order
+        p = Int32(infections.id_b[r])
+        haskey(info, p) && (repeats += 1; continue)
+        info[p] = InfectionInfo(Int16(infections.tick[r]), Int16(infections.symptom_onset[r]),
+            Int32(infections.id_a[r]), _char(infections.setting_type[r]))
     end
-    return InfectionIndex(df, by_b, by_a)
+    repeats > 0 && @warn "Tracing: $repeats reinfections ignored (only first infections are used)"
+
+    st = TracingState(spec, meeting_index(contacts), info, find_prob_by_char(spec),
+        GEMS.Random.Xoshiro(spec.seed), CheckEvent[], Dict{Int32, Traced}())
+
+    # placeholder starting points: detected symptomatic cases
+    for p in sort!(collect(keys(info)))
+        i = info[p]
+        i.onset >= 0 || continue
+        rand(st.rng) < spec.detect_prob || continue
+        schedule!(st, CheckEvent(i.onset + spec.detect_delay, p, 0, Int32(-1), Int16[], :detected))
+    end
+    return st
 end
 
-"""
-    latest_infection(inf, person, t)
+_event_key(e::CheckEvent) = (e.time, e.person, e.finder)
 
-Row of `person`'s latest infection with exposure at or before tick `t`, or 0 if none.
+schedule!(st::TracingState, e::CheckEvent) =
+    insert!(st.events, searchsortedlast(st.events, e; by = _event_key) + 1, e)
+
+###
+### ONE DAY
+###
+
 """
-function latest_infection(inf::InfectionIndex, person::Int32, t)
-    best = 0
-    for r in get(inf.by_infectee, person, Int[])
-        inf.df.tick[r] <= t && (best == 0 || inf.df.tick[r] >= inf.df.tick[best]) && (best = r)
+    trace_day!(st, day)
+
+Does every test and trace due on `day` (time rounded down), including those that tracing on
+that day schedules for the same day.
+"""
+function trace_day!(st::TracingState, day::Integer)
+    while !isempty(st.events) && floor(Int, first(st.events).time) <= day
+        e = popfirst!(st.events)
+        floor(Int, e.time) < day && error("tracing: an event for day $(floor(Int, e.time)) was left before day $day")
+        _check!(st, e)
     end
-    return best
+    return st
 end
 
-# a contact: (contact id, setting type, setting id)
-const ContactKey = Tuple{Int32, DataType, Int32}
+# infected by `day` (the test is perfect)
+_infected(st::TracingState, p::Int32, day::Integer) = (i = get(st.info, p, nothing); i !== nothing && i.tick <= day)
 
-# keeps the latest tick of each contact
-_add_contact!(contacts, key::ContactKey, t) = (contacts[key] = max(get(contacts, key, Int16(t)), Int16(t)))
-
-"""
-    redraw_contacts!(contacts, buf, sim, ix, spec, ind, T, a, b, rng)
-
-Adds `ind`'s contacts in its setting of type `T` from tick `a` to `b` to `contacts`.
-"""
-function redraw_contacts!(contacts, buf, sim, ix::VisitIndex, spec::TracingSpec, ind, T::DataType, a, b, rng)
-    pop = population(sim)
-    if T <: TemporarySetting
-        tname = nameof(T)
-        for t in Int16(a):Int16(b)
-            vid = venue_of(ix, id(ind), tname, t)
-            vid == 0 && continue
-            ids = attendee_ids(ix, tname, t, vid)
-            if spec.venue_contacts == :all
-                for c in ids
-                    c == id(ind) || _add_contact!(contacts, (c, T, vid), t)
-                end
-            else
-                members = [get_individual_by_id(pop, c) for c in ids]
-                s = GEMS.setting(settingscontainer(sim), T, vid)
-                _redraw_in!(contacts, buf, s, T, vid, members, ind, t, t, rng)
-            end
-        end
-    else
-        s = GEMS._member_setting(ind, sim, T)
-        isnothing(s) && return contacts
-        _redraw_in!(contacts, buf, s, T, id(s), individuals(s, sim), ind, a, b, rng)
-    end
-    return contacts
+# when `p` got sick as known at time `t`: symptom onset if it has happened, else the first positive test
+function _sick_time(st::TracingState, p::Int32, t::Float64)
+    s = Inf
+    i = get(st.info, p, nothing)
+    i !== nothing && 0 <= i.onset <= floor(t) && (s = Float64(i.onset))
+    tr = get(st.people, p, nothing)
+    tr !== nothing && tr.positive && (s = min(s, tr.pos_time))
+    return s
 end
 
-# re-draws `ind`'s contacts among `members` of setting `s` at every tick from `a` to `b`
-function _redraw_in!(contacts, buf, s, T, sid, members, ind, a, b, rng)
-    length(members) < 2 && return contacts
-    pos = findfirst(m -> m === ind, members)
-    isnothing(pos) && return contacts
-    for t in Int16(a):Int16(b)
-        empty!(buf)
-        GEMS.sample_contacts!(buf, s.contact_sampling_method, s, pos, members, t, true, rng)
-        for c in buf
-            id(c) == id(ind) || _add_contact!(contacts, (id(c), T, Int32(sid)), t)
-        end
+# tests `e.person`; if positive, judges the link to the finder and traces them
+function _check!(st::TracingState, e::CheckEvent)
+    day = floor(Int, e.time)
+    tr = get!(st.people, e.person) do
+        Traced(e.via, e.time, e.depth, 0, false, NaN, false, Int32(-1), "")
     end
-    return contacts
+    tr.checks += 1
+    if !tr.positive
+        _infected(st, e.person, day) || return nothing
+        tr.positive = true
+        tr.pos_time = e.time
+        tr.depth = e.depth
+    end
+    e.finder >= 0 && _judge_link!(st, e.finder, e.person, e.days, e.time)
+    # a detected case starts a new chain at depth 0
+    depth = e.via == :detected ? 0 : tr.depth
+    !tr.traced && depth < st.spec.max_depth && _trace!(st, e.person, e.time, depth)
+    return nothing
 end
 
+# lists `p`'s meetings in the window, finds them, and schedules their tests
+function _trace!(st::TracingState, p::Int32, t::Float64, depth::Int)
+    st.people[p].traced = true
+    day = floor(Int, t)
+    found = Dict{Int32, Vector{Int16}}()
+    for m in get(st.meetings, p, Meeting[])
+        day - st.spec.window <= m.tick <= day || continue
+        rand(st.rng) < get(st.probs, m.setting_type, 0.0) || continue
+        days = get!(Vector{Int16}, found, m.other)
+        m.tick in days || push!(days, m.tick)
+    end
+    for c in sort!(collect(keys(found)))
+        schedule!(st, CheckEvent(t + st.spec.check_delay, c, depth + 1, p, found[c], :traced))
+    end
+    return nothing
+end
+
+# finder `f` and positive `b` met on `days`: the one sick first infected the other, if a meeting
+# lies in the infectee's incubation window
+function _judge_link!(st::TracingState, f::Int32, b::Int32, days::Vector{Int16}, t::Float64)
+    sf = _sick_time(st, f, t)
+    sb = _sick_time(st, b, t)
+    in_window(s) = any(m -> s - st.spec.max_incubation <= m <= s - st.spec.min_incubation, days)
+    if sf < sb
+        in_window(sb) && _assign!(st, b, f)
+    elseif sb < sf
+        in_window(sf) && _assign!(st, f, b)
+    elseif isfinite(sf) && in_window(sb)
+        _assign_unknown!(st, b, "direction")
+        _assign_unknown!(st, f, "direction")
+    end
+    return nothing
+end
+
+function _assign!(st::TracingState, infectee::Int32, infector::Int32)
+    tr = st.people[infectee]
+    if tr.infector < 0 && tr.unknown == ""
+        tr.infector = infector
+    elseif tr.infector != infector
+        tr.infector = -1
+        tr.unknown = "multiple_sources"
+    end
+    return nothing
+end
+
+function _assign_unknown!(st::TracingState, p::Int32, reason::String)
+    tr = st.people[p]
+    if tr.infector < 0 && tr.unknown == ""
+        tr.unknown = reason
+    elseif tr.unknown != reason
+        tr.infector = -1
+        tr.unknown = "multiple_sources"
+    end
+    return nothing
+end
+
+###
+### POST-HOC DRIVER AND OUTPUT
+###
+
 """
-    trace_contacts(sim, infections, visits, spec; end_tick)
+    trace_run(spec, contacts, infections; last_day) -> DataFrame
 
-Traces every detected infection (see `TracingSpec`) and returns one row per contact found,
-traced or not:
+Runs tracing day by day up to `last_day` and returns one row per person reached:
 
-- `index_id`, `index_infection_id`, `detection_tick`, `depth` (1 = detected case)
-- `direction`: "backward" or "forward"
-- `contact_id`, `setting_type`, `setting_id`, `contact_tick` (latest tick they met in that setting)
-- `transmission`: this pair is a logged transmission in that setting (either way)
-- `contact_infected`: the contact had been infected by the detection tick
-- `traced`: the contact was traced (success probability of the setting type)
-
-`infections` is the infection log (`infections(sim)` or a saved one), `visits` the venue visits,
-`end_tick` the last simulated tick (no detection after it). `sim` gives memberships and
-contact sampling; it does not need to have run.
+- `id`, `found_via` (detected / traced), `first_check` (time), `depth`, `checks`
+- `positive`, `pos_time` (first positive test), `symptom_onset` (-1 if none)
+- `inferred_infector` (-1 if none), `unknown_reason` ("", direction, multiple_sources)
+- `true_infector`, `true_infection_tick`, `true_setting_type` (-1 / '-' if never infected)
+- `correct`: positive and the inferred infector is the true one
 """
-function trace_contacts(sim, infections, visits::VenueVisits, spec::TracingSpec; end_tick)
-    spec.venue_contacts in (:redrawn, :all) || error("venue_contacts must be :redrawn or :all")
-    rng = GEMS.Random.Xoshiro(spec.seed)
-    inf = InfectionIndex(infections)
-    ix = VisitIndex(visits)
-    df = inf.df
-
-    # traced setting types present in the simulation, and their characters in the infection log
-    types = DataType[]
-    type_of_char = Dict{Char, DataType}()
-    for T in sort!(collect(keys(spec.settings)), by = string)
-        vec = settings(settingscontainer(sim), T)
-        if isempty(vec)
-            @warn "Tracing: no $(T) settings in this simulation; skipped"
-            continue
-        end
-        push!(types, T)
-        type_of_char[settingchar(first(vec))] = T
+function trace_run(spec::TracingSpec, contacts, infections; last_day::Integer)
+    st = TracingState(spec, contacts, infections)
+    first_day = isempty(st.events) ? 0 : floor(Int, first(st.events).time)
+    for day in first_day:last_day
+        trace_day!(st, day)
     end
+    isempty(st.events) || println("Tracing: ", length(st.events), " tests fall after the last day and were not done")
+    return tracing_table(st)
+end
 
-    # detected infections: (person, infection row, detection tick, depth)
-    queue = Tuple{Int32, Int, Int16, Int}[]
-    for r in 1:GEMS.DataFrames.nrow(df)
-        df.symptom_onset[r] >= 0 || continue
-        D = df.symptom_onset[r] + spec.detect_delay
-        D <= end_tick || continue
-        rand(rng) < spec.detect_prob || continue
-        push!(queue, (Int32(df.id_b[r]), r, Int16(D), 1))
-    end
-    sort!(queue, by = q -> (q[3], q[1]))
-    queued = Set(df.infection_id[q[2]] for q in queue)
-
-    out = (index_id = Int32[], index_infection_id = Int32[], detection_tick = Int16[], depth = Int[],
-           direction = String[], contact_id = Int32[], setting_type = String[], setting_id = Int32[],
-           contact_tick = Int16[], transmission = Bool[], contact_infected = Bool[], traced = Bool[])
-    buf = Individual[]
-    pop = population(sim)
-
-    i = 0
-    while i < length(queue)
-        i += 1
-        p, r, D, depth = queue[i]
-        ind = get_individual_by_id(pop, p)
-        onset = df.infectiousness_onset[r]
-        recovery = df.recovery[r]
-
-        windows = Tuple{String, Int, Int}[]
-        back_end = onset >= 0 ? min(onset - 1, D - 1) : D - 1
-        push!(windows, ("backward", max(0, D - spec.lookback), back_end))
-        if onset >= 0
-            fwd_end = recovery >= 0 ? min(recovery - 1, D - 1) : D - 1
-            push!(windows, ("forward", max(onset, D - spec.lookback), fwd_end))
-        end
-
-        for (direction, a, b) in windows
-            a <= b || continue
-            contacts = Dict{ContactKey, Int16}()
-            for T in types
-                redraw_contacts!(contacts, buf, sim, ix, spec, ind, T, a, b, rng)
-            end
-
-            # logged transmissions in the window: the index's own infecter (backward), its infectees (forward)
-            transmissions = Set{ContactKey}()
-            rows = direction == "backward" ? [r] : get(inf.by_infecter, p, Int[])
-            for tr in rows
-                other = Int32(direction == "backward" ? df.id_a[tr] : df.id_b[tr])
-                other > 0 && a <= df.tick[tr] <= b || continue
-                T = get(type_of_char, only(string(df.setting_type[tr])), nothing)
-                isnothing(T) && continue
-                key = (other, T, Int32(df.setting_id[tr]))
-                push!(transmissions, key)
-                _add_contact!(contacts, key, df.tick[tr])
-            end
-
-            # one success draw per contact, in a fixed order
-            for key in sort!(collect(keys(contacts)), by = k -> (k[1], string(k[2]), k[3]))
-                c, T, sid = key
-                c_row = latest_infection(inf, c, D)
-                traced = rand(rng) < spec.settings[T]
-                push!(out.index_id, p);  push!(out.index_infection_id, df.infection_id[r])
-                push!(out.detection_tick, D);  push!(out.depth, depth)
-                push!(out.direction, direction);  push!(out.contact_id, c)
-                push!(out.setting_type, string(nameof(T)));  push!(out.setting_id, sid)
-                push!(out.contact_tick, contacts[key]);  push!(out.transmission, key in transmissions)
-                push!(out.contact_infected, c_row > 0);  push!(out.traced, traced)
-
-                # chains: a traced infected contact is traced in turn, on the same tick
-                if depth < spec.max_depth && traced && c_row > 0 && !(df.infection_id[c_row] in queued)
-                    push!(queue, (c, c_row, D, depth + 1))
-                    push!(queued, df.infection_id[c_row])
-                end
-            end
-        end
-    end
-    return GEMS.DataFrames.DataFrame(out)
+function tracing_table(st::TracingState)
+    ids = sort!(collect(keys(st.people)))
+    tr = [st.people[p] for p in ids]
+    inf = [get(st.info, p, nothing) for p in ids]
+    true_inf = [i === nothing ? Int32(-1) : i.infector for i in inf]
+    inferred = [x.infector for x in tr]
+    return GEMS.DataFrames.DataFrame(
+        id = ids,
+        found_via = string.(getfield.(tr, :found_via)),
+        first_check = getfield.(tr, :first_check),
+        depth = getfield.(tr, :depth),
+        checks = getfield.(tr, :checks),
+        positive = getfield.(tr, :positive),
+        pos_time = getfield.(tr, :pos_time),
+        symptom_onset = [i === nothing ? Int16(-1) : i.onset for i in inf],
+        inferred_infector = inferred,
+        unknown_reason = getfield.(tr, :unknown),
+        true_infector = true_inf,
+        true_infection_tick = [i === nothing ? Int16(-1) : i.tick for i in inf],
+        true_setting_type = [i === nothing ? '-' : i.setting_type for i in inf],
+        correct = [x.positive && x.infector >= 0 && x.infector == t for (x, t) in zip(tr, true_inf)])
 end
 
 """
-    print_tracing_summary(traced)
+    print_tracing_summary(tr)
 
-Detected cases, and contacts found / traced / infected per setting type and direction.
+People reached, tested positive / negative, and how the inferred infectors compare to the true ones.
 """
 function print_tracing_summary(tr)
     n = GEMS.DataFrames.nrow(tr)
-    println("Tracing: ", length(unique(tr.index_infection_id)), " index cases with contacts, ", n, " contacts found")
-    n == 0 && return
-    println(rpad("setting", 14), rpad("direction", 11), rpad("found", 9), rpad("traced", 9),
-            rpad("infected", 10), "transmissions")
-    g = GEMS.DataFrames.groupby(tr, [:setting_type, :direction])
-    for k in sort(collect(keys(g)), by = k -> (k.setting_type, k.direction))
-        d = g[k]
-        println(rpad(k.setting_type, 14), rpad(k.direction, 11), rpad(GEMS.DataFrames.nrow(d), 9),
-                rpad(sum(d.traced), 9), rpad(sum(d.contact_infected), 10), sum(d.transmission))
+    pos = tr[tr.positive, :]
+    pct(k, m) = m == 0 ? "-" : string(round(100k / m, digits = 1), "%")
+    println("Tracing: ", n, " people reached, ", count(==("detected"), tr.found_via), " detected cases")
+    println("  tested positive: ", GEMS.DataFrames.nrow(pos), ", negative: ", n - GEMS.DataFrames.nrow(pos))
+    np = GEMS.DataFrames.nrow(pos)
+    linked = count(>=(0), pos.inferred_infector)
+    println("  among positives: inferred infector ", linked, " (", pct(linked, np), "), correct ",
+        sum(pos.correct), " (", pct(sum(pos.correct), linked), " of inferred)")
+    for reason in ("direction", "multiple_sources")
+        k = count(==(reason), pos.unknown_reason)
+        println("  unknown: ", rpad(reason, 17), k, " (", pct(k, np), ")")
     end
-end
-
-###
-### SAVING A RUN AND TRACING IT LATER
-###
-
-"""
-    save_run(sim, visits; dir = new folder in Scripts/results)
-
-Writes what tracing needs: `infections.csv`, `venue_visits.csv` and `run_info.csv` (last tick,
-start date). Returns the folder.
-"""
-function save_run(sim, visits::VenueVisits;
-        dir = joinpath(@__DIR__, "results", GEMS.Dates.format(GEMS.Dates.now(), "yyyy-mm-dd_HHMMSS")))
-    mkpath(dir)
-    GEMS.CSV.write(joinpath(dir, "infections.csv"), infections(sim))
-    save_visits(joinpath(dir, "venue_visits.csv"), visits)
-    GEMS.CSV.write(joinpath(dir, "run_info.csv"),
-        GEMS.DataFrames.DataFrame(end_tick = [Int(tick(sim))], startdate = [sim.startdate]))
-    return dir
+    none = count(i -> pos.inferred_infector[i] < 0 && pos.unknown_reason[i] == "", 1:np)
+    println("  no link found:    ", rpad("", 9), none, " (", pct(none, np), ")")
+    println("  positives by depth: ", sort(collect(GEMS.StatsBase.countmap(pos.depth))))
 end
 
 """
-    trace_saved_run(sim, dir, spec)
+    trace_saved_run(dir, spec) -> DataFrame
 
-Traces a run saved by `save_run` and writes `traced_contacts.csv` into `dir`. `sim` must be
-built from the same population and venue setup (it need not run). Returns the table.
+Traces a run saved by `save_run` (contacts.jl) and writes `traced.csv` into `dir`.
 """
-function trace_saved_run(sim, dir, spec::TracingSpec)
+function trace_saved_run(dir, spec::TracingSpec)
+    contacts = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "contacts.csv")))
     inf = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "infections.csv")))
-    visits = load_visits(joinpath(dir, "venue_visits.csv"))
-    end_tick = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "run_info.csv"))).end_tick[1]
-    tr = trace_contacts(sim, inf, visits, spec; end_tick = end_tick)
-    GEMS.CSV.write(joinpath(dir, "traced_contacts.csv"), tr)
+    info = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "run_info.csv")))
+    hasproperty(info, :prethinning) && info.prethinning[1] &&
+        @warn "This run used transmission prethinning: its contact log misses most contacts"
+    tr = trace_run(spec, contacts, inf; last_day = info.end_tick[1] - 1)
+    GEMS.CSV.write(joinpath(dir, "traced.csv"), tr)
     return tr
 end

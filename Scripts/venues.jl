@@ -60,7 +60,7 @@ end
 
 Who was in which venue on which tick: one entry per person per visit, stored as the columns
 of a long table (`tick, type, venue_id, person_id`). Filled by `fill_all_venues!`, read by
-contact tracing (tracing.jl). Entries come grouped by tick, then type, then venue.
+the run report (report.jl). Entries come grouped by tick, then type, then venue.
 """
 struct VenueVisits
     tick::Vector{Int16}
@@ -227,7 +227,7 @@ end
 Empties every temporary venue, then fills all enabled venue types for tick `t`.
 Each type draws independently: a person can visit several types on the same day.
 If `attendance_log` is a vector, pushes one `(tick, weekday, type, attendees)` entry per type.
-If `visits` is a `VenueVisits`, records who went to which venue (needed for contact tracing).
+If `visits` is a `VenueVisits`, records who went to which venue (used by the run report).
 """
 function fill_all_venues!(sim, specs, state, rng, t; attendance_log = nothing, visits = nothing)
     clear_venues!(sim, specs)
