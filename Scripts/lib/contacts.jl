@@ -84,7 +84,7 @@ Writes what tracing and report_run.jl need: `infections.csv`, `contacts.csv`, `v
 and `run_info.csv` (last tick, start date, population size, seed). Returns the folder.
 """
 function save_run(sim, visits::VenueVisits, contacts::ContactLog; seed = "not set",
-        dir = joinpath(@__DIR__, "results", GEMS.Dates.format(GEMS.Dates.now(), "yyyy-mm-dd_HHMMSS")))
+        dir = joinpath(@__DIR__, "..", "results", GEMS.Dates.format(GEMS.Dates.now(), "yyyy-mm-dd_HHMMSS")))
     mkpath(dir)
     GEMS.CSV.write(joinpath(dir, "infections.csv"), infections(sim))
     GEMS.CSV.write(joinpath(dir, "contacts.csv"), contact_table(contacts))

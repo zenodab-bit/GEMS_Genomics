@@ -1,6 +1,6 @@
 # Machinery for temporary venues (NightClub, Shop, ...).
 # Users decide WHICH venues exist and WHO goes in venues_config.jl (and the CSV files in
-# Scripts/venues/); this file does the work and should rarely need changes. Everything here
+# Scripts/inputs/venues/); this file does the work and should rarely need changes. Everything here
 # loops over the specs, so a new venue type only needs a new VenueSpec (plus its struct in venue_types.jl).
 
 const WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -102,7 +102,7 @@ The venues of a spec as a vector of NamedTuples, from `venues_file` or `n` ident
 """
 function venue_rows(spec::VenueSpec)
     if !isempty(spec.venues_file)
-        df = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(@__DIR__, spec.venues_file); stripwhitespace = true))
+        df = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(@__DIR__, "..", spec.venues_file); stripwhitespace = true))
         return [(name       = string(_cell(r, :name, "$(nameof(spec.type)) $i")),
                  popularity = Float64(_cell(r, :popularity, spec.popularity)),
                  capacity   = Int(_cell(r, :capacity, spec.capacity)),

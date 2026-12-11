@@ -11,8 +11,8 @@ import Pkg; Pkg.activate(@__DIR__)
 using GEMS
 
 include("venue_types.jl")                  # registers the venue log chars ('n', 'k')
-include("venues.jl")                       # VenueVisits, load_visits
-include("report.jl")
+include("lib/venues.jl")                       # VenueVisits, load_visits
+include("lib/report.jl")
 
 function newest_results_dir()
     root = joinpath(@__DIR__, "results")

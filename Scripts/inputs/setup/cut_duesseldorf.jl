@@ -3,7 +3,7 @@
 # Default: Düsseldorf (AGS 05111000) out of "NRW". Residents only: households whose AGS is the
 # city, the people living in them, and only the settings those people use.
 #
-#   julia --project=Scripts Scripts/setup/cut_duesseldorf.jl
+#   julia --project=Scripts Scripts/inputs/setup/cut_duesseldorf.jl
 #
 # Output (gitignored, GEMS' own local population folder):
 #   localdata/DUS/people_DUS.jld2, localdata/DUS/settings_DUS.jld2

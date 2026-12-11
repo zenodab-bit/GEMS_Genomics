@@ -11,9 +11,9 @@ import Pkg; Pkg.activate(@__DIR__)
 using GEMS
 
 include("venue_types.jl")                  # registers the venue log chars ('n', 'k')
-include("tracing.jl")
+include("lib/tracing.jl")
 
-# tracing decisions; fields are explained in tracing.jl (TracingSpec)
+# tracing decisions; fields are explained in lib/tracing.jl (TracingSpec)
 TRACING = TracingSpec(
     # leaf setting type => chance that a meeting there is found
     # (container levels inherit: Department/Workplace/WorkplaceSite use Office, SchoolYear/School/SchoolComplex use SchoolClass)

@@ -3,8 +3,8 @@
 #   julia Scripts/simulation.jl
 #
 # Run length, start date and seed come from config.toml ([Simulation] seed, StopCriterion limit).
-# Venue decisions: venues_config.jl. Venue machinery: venues.jl.
-# Every contact of every infectious person is logged (contacts.jl); needs transmission_prethinning = false.
+# Venue decisions: venues_config.jl. Venue machinery: lib/venues.jl.
+# Every contact of every infectious person is logged (lib/contacts.jl); needs transmission_prethinning = false.
 # Contact tracing runs separately on the run saved here, with its decisions in trace_run.jl:
 #   julia Scripts/trace_run.jl [results folder]
 
@@ -13,10 +13,10 @@ import Pkg; Pkg.activate(@__DIR__)
 using GEMS
 
 include("venue_types.jl")                  # NightClub, Shop structs
-include("venues.jl")
+include("lib/venues.jl")
 include("venues_config.jl")
-include("contacts.jl")                     # contact log, save_run
-include("report.jl")                       # write_report: summary.txt and plots
+include("lib/contacts.jl")                     # contact log, save_run
+include("lib/report.jl")                       # write_report: summary.txt and plots
 
 const CONFIG = joinpath(@__DIR__, "config.toml")
 

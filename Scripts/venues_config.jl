@@ -1,6 +1,6 @@
 # User decisions: which venue types exist, how many, and who goes.
 # One VenueSpec per venue type; set enabled = false to switch one off.
-# Fields are explained in venues.jl (VenueSpec). Individual venues: CSV files in Scripts/venues/.
+# Fields are explained in venues.jl (VenueSpec). Individual venues: CSV files in Scripts/inputs/venues/.
 
 #                    Mon  Tue  Wed  Thu  Fri  Sat  Sun
 const CLUB_DAYS  = (0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.0)
@@ -20,7 +20,7 @@ const SHOP_SEX   = (1.1, 0.9, 1.0)
 VENUES = [
     VenueSpec(type        = NightClub,
               enabled = true,
-              venues_file = "venues/nightclubs.csv",   # one row per club
+              venues_file = "inputs/venues/nightclubs.csv",   # one row per club
               contacts    = 5.0,                       # default if a row has none
               attendance  = club_attendance,
               sex_weights = CLUB_SEX,
