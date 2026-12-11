@@ -1,0 +1,6 @@
+[deps]
+DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
+GEMS = "be47d99e-7859-414d-a902-bf4cb6b83c8a"
+
+[sources]
+GEMS = {path = ".."}
