@@ -12,6 +12,9 @@ using GEMS
 
 include("venue_types.jl")                  # registers the venue log chars ('n', 'k')
 include("lib/tracing.jl")
+include("lib/venues.jl")                   # VenueVisits, needed by report.jl
+include("lib/report.jl")                   # plot style and day axis helpers
+include("lib/tracing_plots.jl")
 
 # tracing decisions; fields are explained in lib/tracing.jl (TracingSpec)
 TRACING = TracingSpec(
@@ -28,7 +31,7 @@ TRACING = TracingSpec(
     window         = 10,     # days looked back from the day a person is traced
     max_incubation = 7,      # meeting at most this many days before the infectee got sick
     min_incubation = 0,      # meeting at least this many days before the infectee got sick
-    check_delay    = 1.0,    # days from tracing someone to testing their contacts (fractions add up)
+    check_delay    = 0.5,    # days from tracing someone to testing their contacts (fractions add up)
     max_depth      = 3,      # steps from a found case (1 = test their contacts, trace no further)
     detect_prob    = 1.0,    # placeholder start: chance that a symptomatic case is found
     detect_delay   = 2.0,    # placeholder start: days from symptom onset to being found
@@ -49,3 +52,4 @@ t0 = time()
 traced = trace_saved_run(dir, TRACING)
 print_tracing_summary(traced)
 println("Saved to ", joinpath(dir, "traced.csv"), " (", round(time() - t0, digits = 1), " s)")
+write_tracing_report(dir, traced, TRACING)

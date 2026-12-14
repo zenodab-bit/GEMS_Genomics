@@ -131,6 +131,8 @@ end
 # what tracing knows about a person it reached
 mutable struct Traced
     found_via::Symbol    # :detected or :traced (first time reached)
+    found_by::Int32      # whose trace first reached them, -1 if detected
+    positive_by::Int32   # whose trace gave the positive test, -1 if detected (or never positive)
     first_check::Float64
     depth::Int           # steps from a found case when they tested positive (or first check)
     checks::Int
@@ -233,12 +235,13 @@ end
 function _check!(st::TracingState, e::CheckEvent)
     day = floor(Int, e.time)
     tr = get!(st.people, e.person) do
-        Traced(e.via, e.time, e.depth, 0, false, NaN, false, Int32(-1), "")
+        Traced(e.via, e.finder, Int32(-1), e.time, e.depth, 0, false, NaN, false, Int32(-1), "")
     end
     tr.checks += 1
     if !tr.positive
         _infected(st, e.person, day) || return nothing
         tr.positive = true
+        tr.positive_by = e.finder
         tr.pos_time = e.time
         tr.depth = e.depth
     end
@@ -314,7 +317,9 @@ end
 
 Runs tracing day by day up to `last_day` and returns one row per person reached:
 
-- `id`, `found_via` (detected / traced), `first_check` (time), `depth`, `checks`
+- `id`, `found_via` (detected / traced), `found_by` (whose trace first reached them, -1 if detected),
+  `positive_by` (whose trace gave the positive test, -1 if detected or never positive),
+  `first_check` (time), `depth`, `checks`
 - `positive`, `pos_time` (first positive test), `symptom_onset` (-1 if none)
 - `inferred_infector` (-1 if none), `unknown_reason` ("", direction, multiple_sources)
 - `true_infector`, `true_infection_tick`, `true_setting_type` (-1 / '-' if never infected)
@@ -326,8 +331,9 @@ function trace_run(spec::TracingSpec, contacts, infections; last_day::Integer)
     for day in first_day:last_day
         trace_day!(st, day)
     end
-    isempty(st.events) || println("Tracing: ", length(st.events), " tests fall after the last day and were not done")
-    return tracing_table(st)
+    tr = tracing_table(st)
+    GEMS.DataFrames.metadata!(tr, "tests_after_last_day", length(st.events))
+    return tr
 end
 
 function tracing_table(st::TracingState)
@@ -339,6 +345,8 @@ function tracing_table(st::TracingState)
     return GEMS.DataFrames.DataFrame(
         id = ids,
         found_via = string.(getfield.(tr, :found_via)),
+        found_by = getfield.(tr, :found_by),
+        positive_by = getfield.(tr, :positive_by),
         first_check = getfield.(tr, :first_check),
         depth = getfield.(tr, :depth),
         checks = getfield.(tr, :checks),
@@ -354,27 +362,29 @@ function tracing_table(st::TracingState)
 end
 
 """
-    print_tracing_summary(tr)
+    print_tracing_summary(tr; io = stdout)
 
 People reached, tested positive / negative, and how the inferred infectors compare to the true ones.
 """
-function print_tracing_summary(tr)
+function print_tracing_summary(tr; io = stdout)
     n = GEMS.DataFrames.nrow(tr)
     pos = tr[tr.positive, :]
-    pct(k, m) = m == 0 ? "-" : string(round(100k / m, digits = 1), "%")
-    println("Tracing: ", n, " people reached, ", count(==("detected"), tr.found_via), " detected cases")
-    println("  tested positive: ", GEMS.DataFrames.nrow(pos), ", negative: ", n - GEMS.DataFrames.nrow(pos))
     np = GEMS.DataFrames.nrow(pos)
+    pct(k, m) = m == 0 ? "-" : string(round(100k / m, digits = 1), "%")
+    println(io, "Tracing: ", n, " people reached, ", count(==("detected"), tr.found_via), " detected cases")
+    println(io, "  tested positive: ", np, ", negative: ", n - np)
+    "tests_after_last_day" in GEMS.DataFrames.metadatakeys(tr) &&
+        println(io, "  tests due after the last day (not done): ", GEMS.DataFrames.metadata(tr, "tests_after_last_day"))
     linked = count(>=(0), pos.inferred_infector)
-    println("  among positives: inferred infector ", linked, " (", pct(linked, np), "), correct ",
+    println(io, "  among positives: inferred infector ", linked, " (", pct(linked, np), "), correct ",
         sum(pos.correct), " (", pct(sum(pos.correct), linked), " of inferred)")
     for reason in ("direction", "multiple_sources")
         k = count(==(reason), pos.unknown_reason)
-        println("  unknown: ", rpad(reason, 17), k, " (", pct(k, np), ")")
+        println(io, "  unknown: ", rpad(reason, 17), k, " (", pct(k, np), ")")
     end
     none = count(i -> pos.inferred_infector[i] < 0 && pos.unknown_reason[i] == "", 1:np)
-    println("  no link found:    ", rpad("", 9), none, " (", pct(none, np), ")")
-    println("  positives by depth: ", sort(collect(GEMS.StatsBase.countmap(pos.depth))))
+    println(io, "  no link found:    ", rpad("", 9), none, " (", pct(none, np), ")")
+    println(io, "  positives by depth: ", sort(collect(GEMS.StatsBase.countmap(pos.depth))))
 end
 
 """
