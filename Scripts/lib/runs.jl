@@ -1,0 +1,80 @@
+# Results folders in Scripts/results: names `yyMMdd-HHmm_<animal>` (e.g. 261217-1353_otter) and finding them.
+# Every run gets an animal no other folder uses, so the animal alone names the run (RUN_FOLDER = "otter").
+# Older folders named like 2026-12-17_133019 still work by full name; sorting by name keeps the newest last.
+
+const RESULTS_ROOT = normpath(joinpath(@__DIR__, "..", "results"))
+
+# animal names for results folders (any lowercase word without spaces or "_" works)
+# 105 options
+const RUN_ANIMALS = [
+    "alpaca", "armadillo", "badger", "bat", "bear", "beaver", "beetle", "bison", "boar", "buffalo", "camel",
+    "cheetah", "chipmunk", "cobra", "condor", "cougar", "coyote", "crane", "deer", "dingo", "dolphin",
+    "donkey", "dove", "duck", "eagle", "falcon", "ferret", "finch", "flamingo", "fox", "frog", "gazelle",
+    "gecko", "gibbon", "giraffe", "goose", "gorilla", "hamster", "hare", "hawk", "hedgehog", "heron",
+    "hippo", "hyena", "ibex", "ibis", "iguana", "impala", "jackal", "jaguar", "kiwi", "koala", "lemur",
+    "lion", "lizard", "llama", "lynx", "magpie", "marten", "meerkat", "mink", "mole", "mongoose", "moose",
+    "narwhal", "newt", "ocelot", "octopus", "okapi", "orca", "otter", "owl", "panda", "parrot", "pelican",
+    "penguin", "pigeon", "puffin", "puma", "quokka", "rabbit", "raven", "rhino", "robin", "salmon", "seal",
+    "shark", "shrew", "sloth", "sparrow", "squid", "stork", "swan", "tapir", "tiger", "toucan", "turtle",
+    "viper", "vulture", "walrus", "weasel", "wolf", "wombat", "yak", "zebra"]
+
+results_dirs() = isdir(RESULTS_ROOT) ? filter(isdir, readdir(RESULTS_ROOT; join = true)) : String[]
+
+# the animal of a folder named yyMMdd-HHmm_<animal>, nothing for other names
+function run_animal(dir)
+    m = match(r"^\d{6}-\d{4}_(.+)$", basename(dir))
+    return m === nothing ? nothing : String(m.captures[1])
+end
+
+"""
+    new_results_dir() -> String
+
+A new folder path in Scripts/results: `yyMMdd-HHmm_<animal>` with an animal no existing folder uses (if all are
+used, one is reused with a warning). Drawn with the system's random device: the simulation and tracing RNGs are
+not touched.
+"""
+function new_results_dir()
+    ts = GEMS.Dates.format(GEMS.Dates.now(), "yymmdd-HHMM")
+    used = Set(filter(!isnothing, run_animal.(results_dirs())))
+    free = [a for a in RUN_ANIMALS if a ∉ used]
+    if isempty(free)
+        @warn "All $(length(RUN_ANIMALS)) animal names are used; reusing one (add names to RUN_ANIMALS in lib/runs.jl)"
+        free = RUN_ANIMALS
+    end
+    for _ in 1:100
+        dir = joinpath(RESULTS_ROOT, ts * "_" * rand(GEMS.Random.RandomDevice(), free))
+        isdir(dir) || return dir
+    end
+    error("no free results folder name for $ts")
+end
+
+"""
+    newest_results_dir() -> String
+
+The newest folder in Scripts/results (last by name).
+"""
+function newest_results_dir()
+    dirs = results_dirs()
+    isempty(dirs) && error("no saved runs in $RESULTS_ROOT; run simulation.jl first")
+    return last(sort(dirs))
+end
+
+"""
+    find_results_dir(name) -> String
+
+`""` = the newest run; a full path; a folder name in Scripts/results; or just the animal (e.g. "otter").
+Stops with an error if nothing or more than one folder matches.
+"""
+function find_results_dir(name::AbstractString)
+    isempty(name) && return newest_results_dir()
+    if isabspath(name)
+        isdir(name) || error("run folder not found: $name")
+        return name
+    end
+    dir = joinpath(RESULTS_ROOT, name)
+    isdir(dir) && return dir
+    hits = [d for d in results_dirs() if run_animal(d) == name]
+    isempty(hits) && error("no results folder named $name or ending in _$name in $RESULTS_ROOT")
+    length(hits) > 1 && error("several results folders end in _$name: $(join(basename.(hits), ", ")); use the full name")
+    return hits[1]
+end

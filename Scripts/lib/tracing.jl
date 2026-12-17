@@ -1,5 +1,7 @@
 # Contact tracing (no isolation) on the contact log of a run (contacts.jl).
-# Never changes the simulation. User decisions: TRACING in trace_run.jl (TracingSpec below).
+# Never changes the simulation. User decisions: TRACING in tracing_config.jl (TracingSpec below).
+# Two drivers feed the same tracer day by day: `trace_run` (post hoc, from the saved tables) and
+# live_tracing.jl (during the run). Same feeding order, so both give the same result.
 #
 # The tracer works day by day and only uses what is known on that day:
 # 1. A person A is found (for now: symptomatic cases, detected with `detect_prob` after `detect_delay`).
@@ -7,16 +9,17 @@
 #    not see who was infectious or who infected whom.
 # 3. Each meeting is found with the probability of its setting type (container levels such as
 #    Department or School use the probability of their leaf type, Office or SchoolClass).
-# 4. Each found person B is tested (perfectly) at A's time + `check_delay` (fractions add up along a
-#    chain; the day is the time rounded down).
+# 4. Each found person B is tested at A's time + `check_delay` (fractions add up along a chain; the day
+#    is the time rounded down), with `sensitivity` and `specificity` (`test_result`). Detected cases are
+#    tested too. Someone already positive is not tested again.
 # 5. If B is positive, the link is judged on "sick times" (symptom onset if it has happened, else the
 #    first positive test): whoever got sick first is the inferred infector, if they met at most
 #    `max_incubation` and at least `min_incubation` days before the infectee's sick time. Equal sick
 #    times give "unknown: direction"; a second, different source gives "unknown: multiple_sources".
 # 6. Every newly positive person is traced in turn, up to `max_depth` steps from a found case.
 #
-# Written as `trace_day!(state, day)` so the same code can later run inside the simulation
-# (daily hook) and act on its results (isolation, quarantine).
+# Each day: `add_infections!` and `add_meetings!` with that day's data, then `trace_day!` and
+# `prune_meetings!` (meetings older than the window are dropped).
 
 """
     TracingSpec
@@ -33,6 +36,9 @@ All user decisions for contact tracing.
 - `max_depth`: steps from a found case; 1 = test the contacts of found cases, but trace no further
 - `detect_prob`, `detect_delay`: placeholder starting points: a symptomatic case is found with
   `detect_prob`, `detect_delay` days after symptom onset (fractions allowed)
+- `sensitivity`: chance that an infected person tests positive
+- `specificity`: chance that a non-infected person tests negative
+  (infected = infected on or before the test day; at 1.0 no random draws are made)
 - `seed`: seed of tracing's own RNG
 """
 Base.@kwdef struct TracingSpec
@@ -44,6 +50,8 @@ Base.@kwdef struct TracingSpec
     max_depth::Int = 3
     detect_prob::Float64 = 1.0
     detect_delay::Float64 = 2.0
+    sensitivity::Float64 = 1.0
+    specificity::Float64 = 1.0
     seed::Int = 1
 end
 
@@ -64,25 +72,37 @@ struct Meeting
 end
 
 """
-    meeting_index(contacts) -> Dict{Int32, Vector{Meeting}}
+    add_meetings!(st, tick, a, b, setting_type, setting_id)
 
-Turns logged contacts (contacts.csv) into meetings per person, without direction or infection
-flag. A pair met twice in the same setting on the same tick (both directions, or drawn twice)
-counts once. Each person's meetings are sorted by tick.
+Adds logged contacts (columns of contacts.csv, or the contact log) to the meetings per person, without
+direction or infection flag. A pair met twice in the same setting on the same tick (both directions, or
+drawn twice) counts once. Add the contacts day by day in tick order: each person's meetings stay sorted
+by tick (the order matters for the finding draws).
 """
-function meeting_index(contacts)
-    a = Int32.(contacts.id_infectious)
-    b = Int32.(contacts.id_contact)
-    rows = [(Int16(contacts.tick[k]), min(a[k], b[k]), max(a[k], b[k]), _char(contacts.setting_type[k]),
-             Int32(contacts.setting_id[k])) for k in eachindex(a)]
+function add_meetings!(st, tick, a, b, setting_type, setting_id)
+    rows = [(Int16(tick[k]), min(Int32(a[k]), Int32(b[k])), max(Int32(a[k]), Int32(b[k])), _char(setting_type[k]),
+             Int32(setting_id[k])) for k in eachindex(tick)]
     unique!(sort!(rows))
-    ix = Dict{Int32, Vector{Meeting}}()
     for (t, p, q, ch, sid) in rows
         p == q && continue
-        push!(get!(Vector{Meeting}, ix, p), Meeting(t, q, ch, sid))
-        push!(get!(Vector{Meeting}, ix, q), Meeting(t, p, ch, sid))
+        push!(get!(Vector{Meeting}, st.meetings, p), Meeting(t, q, ch, sid))
+        push!(get!(Vector{Meeting}, st.meetings, q), Meeting(t, p, ch, sid))
     end
-    return ix
+    return st
+end
+
+"""
+    prune_meetings!(st, day)
+
+Drops the meetings no later trace can look at (before `day + 1 - window`). Call after `trace_day!(st, day)`.
+"""
+function prune_meetings!(st, day::Integer)
+    cutoff = day + 1 - st.spec.window
+    for ms in values(st.meetings)
+        filter!(m -> m.tick >= cutoff, ms)
+    end
+    filter!(kv -> !isempty(kv.second), st.meetings)
+    return st
 end
 
 _char(c::Char) = c
@@ -158,8 +178,8 @@ end
 """
     TracingState
 
-Everything tracing needs and has found so far. Build with `TracingState(spec, contacts, infections)`,
-then call `trace_day!` for each day in order.
+Everything tracing needs and has found so far. Build empty with `TracingState(spec)`, then for each day
+in order: `add_infections!`, `add_meetings!`, `trace_day!`, `prune_meetings!`.
 """
 # one test: `person` tested at `time` after `finder`'s trace (-1 = detected);
 # result "negative", "positive" (first positive) or "already_positive"
@@ -168,6 +188,7 @@ struct CheckRecord
     person::Int32
     finder::Int32
     result::String
+    infected::Bool       # truly infected on or before the test day
 end
 
 struct TracingState
@@ -179,29 +200,29 @@ struct TracingState
     events::Vector{CheckEvent}       # sorted by (time, person, finder)
     people::Dict{Int32, Traced}
     checks::Vector{CheckRecord}      # every test, in the order done
+    repeats::Base.RefValue{Int}      # reinfections ignored (only first infections are used)
 end
 
-function TracingState(spec::TracingSpec, contacts, infections)
-    info = Dict{Int32, InfectionInfo}()
-    order = sortperm(collect(zip(infections.tick, infections.id_b)))
-    repeats = 0
-    for r in order
-        p = Int32(infections.id_b[r])
-        haskey(info, p) && (repeats += 1; continue)
-        info[p] = InfectionInfo(Int16(infections.tick[r]), Int16(infections.symptom_onset[r]),
-            Int32(infections.id_a[r]), _char(infections.setting_type[r]))
-    end
-    repeats > 0 && @warn "Tracing: $repeats reinfections ignored (only first infections are used)"
+TracingState(spec::TracingSpec) = TracingState(spec, Dict{Int32, Vector{Meeting}}(), Dict{Int32, InfectionInfo}(),
+    find_prob_by_char(spec), GEMS.Random.Xoshiro(spec.seed), CheckEvent[], Dict{Int32, Traced}(), CheckRecord[], Ref(0))
 
-    st = TracingState(spec, meeting_index(contacts), info, find_prob_by_char(spec),
-        GEMS.Random.Xoshiro(spec.seed), CheckEvent[], Dict{Int32, Traced}(), CheckRecord[])
+"""
+    add_infections!(st, tick, id_a, id_b, symptom_onset, setting_type)
 
-    # placeholder starting points: detected symptomatic cases
-    for p in sort!(collect(keys(info)))
-        i = info[p]
+Adds new infections (columns of infections.csv, or GEMS's infection logger), in (tick, id_b) order:
+first infections go into what the infection log says about a person, and symptomatic ones may be
+detected (placeholder starting points: `detect_prob`, `detect_delay` days after symptom onset).
+Add them day by day: the detection draws come in that order.
+"""
+function add_infections!(st, tick, id_a, id_b, symptom_onset, setting_type)
+    for r in sortperm(collect(zip(tick, id_b)))
+        p = Int32(id_b[r])
+        haskey(st.info, p) && (st.repeats[] += 1; continue)
+        i = InfectionInfo(Int16(tick[r]), Int16(symptom_onset[r]), Int32(id_a[r]), _char(setting_type[r]))
+        st.info[p] = i
         i.onset >= 0 || continue
-        rand(st.rng) < spec.detect_prob || continue
-        schedule!(st, CheckEvent(i.onset + spec.detect_delay, p, 0, Int32(-1), Int16[], :detected))
+        rand(st.rng) < st.spec.detect_prob || continue
+        schedule!(st, CheckEvent(i.onset + st.spec.detect_delay, p, 0, Int32(-1), Int16[], :detected))
     end
     return st
 end
@@ -233,6 +254,20 @@ end
 # infected by `day` (the test is perfect)
 _infected(st::TracingState, p::Int32, day::Integer) = (i = get(st.info, p, nothing); i !== nothing && i.tick <= day)
 
+"""
+    test_result(st, p, time) -> (positive, infected)
+
+One test of `p` at `time`: `infected` = truly infected on or before that day; positive with chance
+`sensitivity` if infected, `1 - specificity` if not (no random draw when that chance is 0 or 1).
+Every test of the tracer goes through here.
+"""
+function test_result(st::TracingState, p::Int32, time::Float64)
+    infected = _infected(st, p, floor(Int, time))
+    chance = infected ? st.spec.sensitivity : 1 - st.spec.specificity
+    positive = chance >= 1 ? true : chance <= 0 ? false : rand(st.rng) < chance
+    return positive, infected
+end
+
 # when `p` got sick as known at time `t`: symptom onset if it has happened, else the first positive test
 function _sick_time(st::TracingState, p::Int32, t::Float64)
     s = Inf
@@ -251,18 +286,19 @@ function _check!(st::TracingState, e::CheckEvent)
     end
     tr.checks += 1
     if tr.positive
-        push!(st.checks, CheckRecord(e.time, e.person, e.finder, "already_positive"))
+        push!(st.checks, CheckRecord(e.time, e.person, e.finder, "already_positive", _infected(st, e.person, day)))
         # joint find: another trace reaches them on the day of their first positive; the shortest path counts
         if e.finder >= 0 && e.finder != tr.positive_by && floor(e.time) == floor(tr.pos_time)
             e.finder in tr.joint_by || push!(tr.joint_by, e.finder)
             tr.depth = min(tr.depth, e.depth)
         end
     else
-        if !_infected(st, e.person, day)
-            push!(st.checks, CheckRecord(e.time, e.person, e.finder, "negative"))
+        positive, infected = test_result(st, e.person, e.time)
+        if !positive
+            push!(st.checks, CheckRecord(e.time, e.person, e.finder, "negative", infected))
             return nothing
         end
-        push!(st.checks, CheckRecord(e.time, e.person, e.finder, "positive"))
+        push!(st.checks, CheckRecord(e.time, e.person, e.finder, "positive", infected))
         tr.positive = true
         tr.positive_by = e.finder
         tr.pos_time = e.time
@@ -342,7 +378,8 @@ end
     trace_run(spec, contacts, infections; last_day) -> (traced, checks)
 
 Runs tracing day by day up to `last_day`. `checks` has one row per test done
-(`time`, `person`, `finder` (-1 if detected), `result`: negative / positive / already_positive).
+(`time`, `person`, `finder` (-1 if detected), `result`: negative / positive / already_positive,
+`infected`: truly infected then).
 `traced` has one row per person reached:
 
 - `id`, `found_via` (detected / traced), `found_by` (whose trace first reached them, -1 if detected),
@@ -350,22 +387,52 @@ Runs tracing day by day up to `last_day`. `checks` has one row per test done
   `positive_by_all` (positive_by plus the other finders that tested them on the same day: joint find, ";"-separated),
   `own_trace` (traced because detected: their trace starts its own plot),
   `first_check` (time), `depth` (smallest over joint finds), `checks`
-- `positive`, `pos_time` (first positive test), `symptom_onset` (-1 if none)
+- `positive`, `false_positive` (positive but not infected then), `pos_time` (first positive test), `symptom_onset` (-1 if none)
 - `inferred_infector` (-1 if none), `unknown_reason` ("", direction, multiple_sources)
 - `true_infector`, `true_infection_tick`, `true_setting_type` (-1 / '-' if never infected)
 - `correct`: positive and the inferred infector is the true one
 """
 function trace_run(spec::TracingSpec, contacts, infections; last_day::Integer)
-    stamp("building the meeting index")
-    st = TracingState(spec, contacts, infections)
-    first_day = isempty(st.events) ? 0 : floor(Int, first(st.events).time)
-    stamp("tracing days $(first_day) to $(last_day)")
-    for day in first_day:last_day
+    st = TracingState(spec)
+    ct = contacts.tick
+    it = infections.tick
+    cperm = sortperm(ct)
+    iperm = sortperm(it)
+    ci = ii = 1
+    stamp("tracing days 0 to $(last_day)")
+    for day in 0:last_day
+        # this day's infections and contacts (and any before day 0)
+        j = ii
+        while j <= length(iperm) && it[iperm[j]] <= day; j += 1; end
+        r = iperm[ii:j-1]; ii = j
+        add_infections!(st, it[r], infections.id_a[r], infections.id_b[r], infections.symptom_onset[r], infections.setting_type[r])
+        j = ci
+        while j <= length(cperm) && ct[cperm[j]] <= day; j += 1; end
+        r = cperm[ci:j-1]; ci = j
+        add_meetings!(st, ct[r], contacts.id_infectious[r], contacts.id_contact[r], contacts.setting_type[r], contacts.setting_id[r])
         trace_day!(st, day)
+        prune_meetings!(st, day)
         (day % 10 == 0 || day == last_day) && stamp("  day $(day) done, $(length(st.checks)) tests so far")
     end
+    return trace_results(st)
+end
+
+"""
+    trace_results(st) -> (traced, checks)
+
+The two output tables of a finished tracing (see `trace_run`).
+"""
+function trace_results(st::TracingState)
+    st.repeats[] > 0 && @warn "Tracing: $(st.repeats[]) reinfections ignored (only first infections are used)"
     tr = tracing_table(st)
     GEMS.DataFrames.metadata!(tr, "tests_after_last_day", length(st.events))
+    # test outcomes (already positive people are not tested again)
+    tests = [c for c in st.checks if c.result != "already_positive"]
+    GEMS.DataFrames.metadata!(tr, "tests", (
+        true_pos  = count(c -> c.result == "positive" && c.infected, tests),
+        false_pos = count(c -> c.result == "positive" && !c.infected, tests),
+        false_neg = count(c -> c.result == "negative" && c.infected, tests),
+        true_neg  = count(c -> c.result == "negative" && !c.infected, tests)))
     return tr, checks_table(st)
 end
 
@@ -374,7 +441,8 @@ function checks_table(st::TracingState)
         time = getfield.(st.checks, :time),
         person = getfield.(st.checks, :person),
         finder = getfield.(st.checks, :finder),
-        result = getfield.(st.checks, :result))
+        result = getfield.(st.checks, :result),
+        infected = getfield.(st.checks, :infected))
 end
 
 function tracing_table(st::TracingState)
@@ -383,6 +451,7 @@ function tracing_table(st::TracingState)
     inf = [get(st.info, p, nothing) for p in ids]
     true_inf = [i === nothing ? Int32(-1) : i.infector for i in inf]
     inferred = [x.infector for x in tr]
+    false_pos = [x.positive && !_infected(st, p, floor(Int, x.pos_time)) for (p, x) in zip(ids, tr)]
     return GEMS.DataFrames.DataFrame(
         id = ids,
         found_via = string.(getfield.(tr, :found_via)),
@@ -394,6 +463,7 @@ function tracing_table(st::TracingState)
         depth = getfield.(tr, :depth),
         checks = getfield.(tr, :checks),
         positive = getfield.(tr, :positive),
+        false_positive = false_pos,
         pos_time = getfield.(tr, :pos_time),
         symptom_onset = [i === nothing ? Int16(-1) : i.onset for i in inf],
         inferred_infector = inferred,
@@ -401,7 +471,7 @@ function tracing_table(st::TracingState)
         true_infector = true_inf,
         true_infection_tick = [i === nothing ? Int16(-1) : i.tick for i in inf],
         true_setting_type = [i === nothing ? '-' : i.setting_type for i in inf],
-        correct = [x.positive && x.infector >= 0 && x.infector == t for (x, t) in zip(tr, true_inf)])
+        correct = [x.positive && !fp && x.infector >= 0 && x.infector == t for (x, t, fp) in zip(tr, true_inf, false_pos)])
 end
 
 """
@@ -428,6 +498,13 @@ function print_tracing_summary(tr; io = stdout)
     none = count(i -> pos.inferred_infector[i] < 0 && pos.unknown_reason[i] == "", 1:np)
     println(io, "  no link found:    ", rpad("", 9), none, " (", pct(none, np), ")")
     println(io, "  positives by depth: ", sort(collect(GEMS.StatsBase.countmap(pos.depth))))
+    if "tests" in GEMS.DataFrames.metadatakeys(tr)
+        t = GEMS.DataFrames.metadata(tr, "tests")
+        println(io, "Tests: true positive ", t.true_pos, ", false positive ", t.false_pos,
+            ", false negative ", t.false_neg, ", true negative ", t.true_neg)
+        t.false_pos > 0 && println(io, "  Note: the contact log only holds meetings where one side was infectious, ",
+            "so the traces of false positives miss most of their (negative) contacts and look better than they should.")
+    end
 end
 
 """
@@ -436,6 +513,8 @@ end
 Traces a run saved by `save_run` (contacts.jl) in `dir` and writes `traced.csv` and `checks.csv` (every test) into `out`.
 """
 function trace_saved_run(dir, spec::TracingSpec; out = dir)
+    isfile(joinpath(dir, "contacts.csv")) ||
+        error("no contacts.csv in $dir: the run was saved with SAVE_CONTACTS = false and can't be traced afterwards")
     stamp("reading contacts.csv")
     contacts = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "contacts.csv")))
     stamp("  $(GEMS.DataFrames.nrow(contacts)) contacts read; reading infections.csv")

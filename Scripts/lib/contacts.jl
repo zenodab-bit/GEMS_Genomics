@@ -78,20 +78,21 @@ end
 ###
 
 """
-    save_run(sim, visits, contacts; seed = "not set", dir = new folder in Scripts/results)
+    save_run(sim, visits, contacts; seed = "not set", dir = new_results_dir())
 
-Writes what tracing and report_run.jl need: `infections.csv`, `contacts.csv`, `venue_visits.csv`
-and `run_info.csv` (last tick, start date, population size, seed). Returns the folder.
+Writes what tracing and report_run.jl need, into a new folder (`new_results_dir`, lib/runs.jl): `infections.csv`, `contacts.csv` (not if `contacts` is
+`nothing`: the run can't be traced afterwards), `venue_visits.csv` and `run_info.csv` (last tick,
+start date, population size, seed). Returns the folder.
 """
-function save_run(sim, visits::VenueVisits, contacts::ContactLog; seed = "not set",
-        dir = normpath(joinpath(@__DIR__, "..", "results", GEMS.Dates.format(GEMS.Dates.now(), "yyyy-mm-dd_HHMMSS"))))
+function save_run(sim, visits::VenueVisits, contacts::Union{ContactLog, Nothing}; seed = "not set",
+        dir = new_results_dir())
     mkpath(dir)
     GEMS.CSV.write(joinpath(dir, "infections.csv"), infections(sim))
-    GEMS.CSV.write(joinpath(dir, "contacts.csv"), contact_table(contacts))
+    contacts === nothing || GEMS.CSV.write(joinpath(dir, "contacts.csv"), contact_table(contacts))
     save_visits(joinpath(dir, "venue_visits.csv"), visits)
     GEMS.CSV.write(joinpath(dir, "run_info.csv"),
         GEMS.DataFrames.DataFrame(end_tick = [Int(tick(sim))], startdate = [sim.startdate],
             popsize = [length(individuals(population(sim)))], seed = [string(seed)],
-            prethinning = [sim.prethinning]))
+            prethinning = [sim.prethinning], contacts_saved = [contacts !== nothing]))
     return dir
 end
