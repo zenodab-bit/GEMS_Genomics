@@ -141,6 +141,8 @@ mutable struct Traced
     traced::Bool         # own meetings traced
     infector::Int32      # inferred infector, -1 if none
     unknown::String      # "", "direction" or "multiple_sources"
+    own_trace::Bool      # traced because they were detected (starts a trace of their own)
+    joint_by::Vector{Int32}  # other finders that tested them on the day of their first positive (joint find)
 end
 
 # a test to do: `person` at `time`, found by `finder` (-1 = detected) who met them on `days`
@@ -159,6 +161,15 @@ end
 Everything tracing needs and has found so far. Build with `TracingState(spec, contacts, infections)`,
 then call `trace_day!` for each day in order.
 """
+# one test: `person` tested at `time` after `finder`'s trace (-1 = detected);
+# result "negative", "positive" (first positive) or "already_positive"
+struct CheckRecord
+    time::Float64
+    person::Int32
+    finder::Int32
+    result::String
+end
+
 struct TracingState
     spec::TracingSpec
     meetings::Dict{Int32, Vector{Meeting}}
@@ -167,6 +178,7 @@ struct TracingState
     rng::GEMS.Random.Xoshiro
     events::Vector{CheckEvent}       # sorted by (time, person, finder)
     people::Dict{Int32, Traced}
+    checks::Vector{CheckRecord}      # every test, in the order done
 end
 
 function TracingState(spec::TracingSpec, contacts, infections)
@@ -182,7 +194,7 @@ function TracingState(spec::TracingSpec, contacts, infections)
     repeats > 0 && @warn "Tracing: $repeats reinfections ignored (only first infections are used)"
 
     st = TracingState(spec, meeting_index(contacts), info, find_prob_by_char(spec),
-        GEMS.Random.Xoshiro(spec.seed), CheckEvent[], Dict{Int32, Traced}())
+        GEMS.Random.Xoshiro(spec.seed), CheckEvent[], Dict{Int32, Traced}(), CheckRecord[])
 
     # placeholder starting points: detected symptomatic cases
     for p in sort!(collect(keys(info)))
@@ -235,11 +247,22 @@ end
 function _check!(st::TracingState, e::CheckEvent)
     day = floor(Int, e.time)
     tr = get!(st.people, e.person) do
-        Traced(e.via, e.finder, Int32(-1), e.time, e.depth, 0, false, NaN, false, Int32(-1), "")
+        Traced(e.via, e.finder, Int32(-1), e.time, e.depth, 0, false, NaN, false, Int32(-1), "", false, Int32[])
     end
     tr.checks += 1
-    if !tr.positive
-        _infected(st, e.person, day) || return nothing
+    if tr.positive
+        push!(st.checks, CheckRecord(e.time, e.person, e.finder, "already_positive"))
+        # joint find: another trace reaches them on the day of their first positive; the shortest path counts
+        if e.finder >= 0 && e.finder != tr.positive_by && floor(e.time) == floor(tr.pos_time)
+            e.finder in tr.joint_by || push!(tr.joint_by, e.finder)
+            tr.depth = min(tr.depth, e.depth)
+        end
+    else
+        if !_infected(st, e.person, day)
+            push!(st.checks, CheckRecord(e.time, e.person, e.finder, "negative"))
+            return nothing
+        end
+        push!(st.checks, CheckRecord(e.time, e.person, e.finder, "positive"))
         tr.positive = true
         tr.positive_by = e.finder
         tr.pos_time = e.time
@@ -248,7 +271,10 @@ function _check!(st::TracingState, e::CheckEvent)
     e.finder >= 0 && _judge_link!(st, e.finder, e.person, e.days, e.time)
     # a detected case starts a new chain at depth 0
     depth = e.via == :detected ? 0 : tr.depth
-    !tr.traced && depth < st.spec.max_depth && _trace!(st, e.person, e.time, depth)
+    if !tr.traced && depth < st.spec.max_depth
+        tr.own_trace = e.via == :detected
+        _trace!(st, e.person, e.time, depth)
+    end
     return nothing
 end
 
@@ -313,27 +339,42 @@ end
 ###
 
 """
-    trace_run(spec, contacts, infections; last_day) -> DataFrame
+    trace_run(spec, contacts, infections; last_day) -> (traced, checks)
 
-Runs tracing day by day up to `last_day` and returns one row per person reached:
+Runs tracing day by day up to `last_day`. `checks` has one row per test done
+(`time`, `person`, `finder` (-1 if detected), `result`: negative / positive / already_positive).
+`traced` has one row per person reached:
 
 - `id`, `found_via` (detected / traced), `found_by` (whose trace first reached them, -1 if detected),
   `positive_by` (whose trace gave the positive test, -1 if detected or never positive),
-  `first_check` (time), `depth`, `checks`
+  `positive_by_all` (positive_by plus the other finders that tested them on the same day: joint find, ";"-separated),
+  `own_trace` (traced because detected: their trace starts its own plot),
+  `first_check` (time), `depth` (smallest over joint finds), `checks`
 - `positive`, `pos_time` (first positive test), `symptom_onset` (-1 if none)
 - `inferred_infector` (-1 if none), `unknown_reason` ("", direction, multiple_sources)
 - `true_infector`, `true_infection_tick`, `true_setting_type` (-1 / '-' if never infected)
 - `correct`: positive and the inferred infector is the true one
 """
 function trace_run(spec::TracingSpec, contacts, infections; last_day::Integer)
+    stamp("building the meeting index")
     st = TracingState(spec, contacts, infections)
     first_day = isempty(st.events) ? 0 : floor(Int, first(st.events).time)
+    stamp("tracing days $(first_day) to $(last_day)")
     for day in first_day:last_day
         trace_day!(st, day)
+        (day % 10 == 0 || day == last_day) && stamp("  day $(day) done, $(length(st.checks)) tests so far")
     end
     tr = tracing_table(st)
     GEMS.DataFrames.metadata!(tr, "tests_after_last_day", length(st.events))
-    return tr
+    return tr, checks_table(st)
+end
+
+function checks_table(st::TracingState)
+    return GEMS.DataFrames.DataFrame(
+        time = getfield.(st.checks, :time),
+        person = getfield.(st.checks, :person),
+        finder = getfield.(st.checks, :finder),
+        result = getfield.(st.checks, :result))
 end
 
 function tracing_table(st::TracingState)
@@ -347,6 +388,8 @@ function tracing_table(st::TracingState)
         found_via = string.(getfield.(tr, :found_via)),
         found_by = getfield.(tr, :found_by),
         positive_by = getfield.(tr, :positive_by),
+        positive_by_all = [join(filter(>=(0), vcat(x.positive_by, x.joint_by)), ";") for x in tr],
+        own_trace = getfield.(tr, :own_trace),
         first_check = getfield.(tr, :first_check),
         depth = getfield.(tr, :depth),
         checks = getfield.(tr, :checks),
@@ -388,17 +431,28 @@ function print_tracing_summary(tr; io = stdout)
 end
 
 """
-    trace_saved_run(dir, spec) -> DataFrame
+    trace_saved_run(dir, spec; out = dir) -> DataFrame
 
-Traces a run saved by `save_run` (contacts.jl) and writes `traced.csv` into `dir`.
+Traces a run saved by `save_run` (contacts.jl) in `dir` and writes `traced.csv` and `checks.csv` (every test) into `out`.
 """
-function trace_saved_run(dir, spec::TracingSpec)
+function trace_saved_run(dir, spec::TracingSpec; out = dir)
+    stamp("reading contacts.csv")
     contacts = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "contacts.csv")))
+    stamp("  $(GEMS.DataFrames.nrow(contacts)) contacts read; reading infections.csv")
     inf = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "infections.csv")))
     info = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "run_info.csv")))
     hasproperty(info, :prethinning) && info.prethinning[1] &&
         @warn "This run used transmission prethinning: its contact log misses most contacts"
-    tr = trace_run(spec, contacts, inf; last_day = info.end_tick[1] - 1)
-    GEMS.CSV.write(joinpath(dir, "traced.csv"), tr)
+    tr, checks = trace_run(spec, contacts, inf; last_day = info.end_tick[1] - 1)
+    stamp("writing traced.csv and checks.csv")
+    mkpath(out)
+    GEMS.CSV.write(joinpath(out, "traced.csv"), tr)
+    GEMS.CSV.write(joinpath(out, "checks.csv"), checks)
     return tr
+end
+
+# progress line with the clock time, shown at once (long runs)
+function stamp(msg)
+    println(GEMS.Dates.format(GEMS.Dates.now(), "HH:MM:SS"), "  ", msg)
+    flush(stdout)
 end

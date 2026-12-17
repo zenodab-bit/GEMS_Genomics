@@ -9,7 +9,7 @@
     [Simulation.StartCondition]
         type = "InfectedFraction"
         [Simulation.StartCondition.parameters]
-            fraction = 0.001
+            fraction = 0.00001
             pathogen = "all" # every pathogen; use a name to seed just one
 
     [Simulation.StopCriterion]
