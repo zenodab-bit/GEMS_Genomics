@@ -1,4 +1,5 @@
-# Results folders in Scripts/results: names `yyMMdd-HHmm_<animal>` (e.g. 261217-1353_otter) and finding them.
+# Results folders in Scripts/results: names `yyMMdd-HHmm_<animal>` (e.g. 261217-1353_otter) and finding them;
+# also wall time per phase of a script (PhaseTimes, timings.csv).
 # Every run gets an animal no other folder uses, so the animal alone names the run (RUN_FOLDER = "otter").
 # Older folders named like 2026-12-17_133019 still work by full name; sorting by name keeps the newest last.
 
@@ -77,4 +78,45 @@ function find_results_dir(name::AbstractString)
     isempty(hits) && error("no results folder named $name or ending in _$name in $RESULTS_ROOT")
     length(hits) > 1 && error("several results folders end in _$name: $(join(basename.(hits), ", ")); use the full name")
     return hits[1]
+end
+
+###
+### TIMING
+###
+
+"""
+    PhaseTimes(start = time())
+
+Wall time per phase of a script. `lap!(pt, name)` ends the phase that ran since the previous lap (or `start`)
+and prints it; `write_phase_times(path, pt)` prints all phases plus the total and writes them to a CSV
+(columns phase, seconds).
+"""
+mutable struct PhaseTimes
+    start::Float64
+    last::Float64
+    phases::Vector{Pair{String, Float64}}
+end
+
+PhaseTimes(start = time()) = PhaseTimes(start, start, Pair{String, Float64}[])
+
+_duration(s) = s < 60 ? string(round(s, digits = 1), " s") : string(floor(Int, s / 60), " min ", round(Int, s % 60), " s")
+
+function lap!(pt::PhaseTimes, name)
+    t = time()
+    push!(pt.phases, name => t - pt.last)
+    pt.last = t
+    println("[time] ", name, ": ", _duration(last(pt.phases[end])))
+    return pt
+end
+
+function write_phase_times(path, pt::PhaseTimes)
+    total = pt.last - pt.start
+    println("\nTime per phase:")
+    for (name, s) in pt.phases
+        println("  ", rpad(name, 34), _duration(s))
+    end
+    println("  ", rpad("total", 34), _duration(total))
+    GEMS.CSV.write(path, GEMS.DataFrames.DataFrame(phase = vcat(first.(pt.phases), "total"),
+        seconds = round.(vcat(last.(pt.phases), total), digits = 1)))
+    return path
 end

@@ -160,7 +160,8 @@ weekday_of(sim, t) = GEMS.Dates.dayofweek(sim.startdate + GEMS.Dates.Day(t))
     fill_venues!(sim, spec, st, rng, t; visits = nothing)
 
 Fills the venues of one type for tick `t`: each pool member goes with probability
-`attendance(age) * day_weights[weekday]` (so at most one venue per type per day), then picks
+`attendance(age) * day_weights[weekday]` (so at most one venue per type per day; people in isolation on day `t`
+stay home), then picks
 a venue weighted by popularity among those not yet at capacity. If all venues are full,
 the remaining goers stay home. Records the attendees in `visits` if given.
 Returns the number of attendees.
@@ -168,7 +169,8 @@ Returns the number of attendees.
 function fill_venues!(sim, spec::VenueSpec, st::VenueState, rng, t; visits = nothing)
     w = spec.day_weights[weekday_of(sim, t)]
     w > 0 || return 0                                        # closed today
-    goers = [st.pool[k] for k in eachindex(st.pool) if rand(rng) < st.prob[k] * w]
+    # people isolated on day `t` stay home (the draw is made for everyone, so without isolations nothing changes)
+    goers = [st.pool[k] for k in eachindex(st.pool) if rand(rng) < st.prob[k] * w && !is_quarantined(st.pool[k], Int16(t))]
     GEMS.Random.shuffle!(rng, goers)                         # no id order at the door
 
     venues  = settings(sim, spec.type)

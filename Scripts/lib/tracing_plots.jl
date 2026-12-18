@@ -1,11 +1,12 @@
 # Pictures and a summary file of one tracing run (traced.csv), written next to it.
 # Uses the house plot style from report.jl (P, PLOT_STYLE, day axis helpers), so include that first.
 #
-# - tracing_summary.txt         tracing parameters and the numbers trace_run.jl prints
+# - tracing_summary.txt         tracing parameters and the numbers simulation.jl prints
 # - tracing_outcomes.png        positives found per depth, split by how their infector was inferred
-# - tracing_timeline.png        per day: true new infections, people first tested, positives found
-# - tracing_chain_<k>.png       one trace (a detected case and everyone its trace tested, up to max_depth; needs checks.csv):
-#                               who tested whom, negatives in grey, inferred vs true infectors, for the traces with most positives
+# - tracing_timeline.png        per day: true new infections, people first found, positives found
+# - tracing_isolation.png       people in isolation per day (needs isolation.csv)
+# - tracing_chain_<k>.png       one trace (a detected case and everyone its lists found, up to max_depth; needs steps.csv):
+#                               who found whom (dot at the find time), negatives in grey, inferred vs true infectors
 # - tracing_tree_<k>.png        the positives of trace k, ordered by the inferred infection tree
 # - tracing_labels_<k>.csv      key of the letters on the positives of trace k (same letters in both plots)
 
@@ -50,7 +51,7 @@ function write_tracing_summary(path, tr, spec::TracingSpec)
         println(io, "\n--- Parameters ---")
         for f in fieldnames(TracingSpec)
             f == :settings && continue
-            println(io, rpad(string(f), 16), getfield(spec, f))
+            println(io, rpad(string(f), 27), getfield(spec, f))
         end
         println(io, "Finding chance per setting type:")
         for (T, p) in sort(collect(spec.settings), by = x -> string(x[1]))
@@ -58,6 +59,7 @@ function write_tracing_summary(path, tr, spec::TracingSpec)
         end
         println(io, "\n--- Results ---")
         print_tracing_summary(tr; io = io)
+        print_isolation_summary(tr; io = io)
     end
 end
 
@@ -88,21 +90,35 @@ end
 """
     plot_tracing_timeline(path, tr, inf, startdate, last_day)
 
-Per day: true new infections (without seeds), people tested for the first time, positives found.
+Per day: true new infections (without seeds), people found for the first time, positives found.
 """
 function plot_tracing_timeline(path, tr, inf, startdate, last_day)
     days = 0:last_day
     true_new = daily_counts(inf.tick[.!is_seed.(inf.id_a)], last_day)
-    tested = daily_counts(floor.(Int, tr.first_check), last_day)
+    tested = daily_counts(floor.(Int, tr.first_found), last_day)
     found = daily_counts(floor.(Int, tr.pos_time[tr.positive]), last_day)
-    detected = daily_counts(floor.(Int, tr.first_check[tr.found_via .== "detected"]), last_day)
+    detected = daily_counts(floor.(Int, tr.first_found[tr.found_via .== "detected"]), last_day)
     p = P.plot(title = "Infections and what tracing sees", ylabel = "People per day",
         xlims = (-0.5, last_day + 0.5), xticks = day_ticks(last_day), legend = :topright, yformatter = :plain)
     add_weekends!(p, startdate, last_day)
     P.plot!(p, days, true_new; linecolor = hexcolor(LINE_COLOR), linewidth = 2, label = "True new infections")
-    P.plot!(p, days, tested; linecolor = hexcolor("#999999"), linewidth = 2, label = "Tested for the first time")
+    P.plot!(p, days, tested; linecolor = hexcolor("#999999"), linewidth = 2, label = "Found for the first time")
     P.plot!(p, days, found; linecolor = hexcolor("#009E73"), linewidth = 2, label = "Positives found")
     P.plot!(p, days, detected; linecolor = hexcolor("#D55E00"), linewidth = 2, linestyle = :dash, label = "Detected cases (chain starts)")
+    p = P.plot(p; size = (1200, 700), xlabel = tracing_day_label(startdate), PLOT_STYLE...)
+    P.savefig(p, path)
+end
+
+"""
+    plot_isolation(path, iso, startdate, last_day)
+
+People in isolation per day (isolation.csv).
+"""
+function plot_isolation(path, iso, startdate, last_day)
+    p = P.plot(title = "People in isolation", ylabel = "People", xlims = (-0.5, last_day + 0.5),
+        xticks = day_ticks(last_day), legend = false, yformatter = :plain)
+    add_weekends!(p, startdate, last_day)
+    P.plot!(p, iso.day, iso.isolated; linecolor = hexcolor(LINE_COLOR), linewidth = 2, label = "")
     p = P.plot(p; size = (1200, 700), xlabel = tracing_day_label(startdate), PLOT_STYLE...)
     P.savefig(p, path)
 end
@@ -112,60 +128,50 @@ end
 ###
 
 """
-    checks_by_finder(checks) -> Dict{Int32, Vector{Int}}
+    finds_by_finder(steps) -> Dict{Int32, Vector{Int}}
 
-Row numbers of checks.csv per finder (detected starts, finder -1, left out).
+Row numbers of the "found" steps (steps.csv) per finder.
 """
-function checks_by_finder(checks)
+function finds_by_finder(steps)
     ix = Dict{Int32, Vector{Int}}()
-    for i in 1:GEMS.DataFrames.nrow(checks)
-        f = Int32(checks.finder[i])
+    for i in 1:GEMS.DataFrames.nrow(steps)
+        steps.event[i] == "found" || continue
+        f = Int32(steps.by[i])
         f >= 0 && push!(get!(Vector{Int}, ix, f), i)
     end
     return ix
 end
 
 """
-    trace_members(root, tr, checks, ix; max_depth) -> Dict{Int32, NamedTuple}
+    trace_members(root, tr, steps, ix, rowof; max_depth) -> Dict{Int32, NamedTuple}
 
-Everyone the trace started by detected case `root` tested, up to `max_depth` steps: per person `depth`
-(shortest path from `root`; for a person first negative then positive: the path of the positive test), `finders`
-(people of this trace whose tests reached them), `neg_at` (finder => time, for their negative tests), `time` (first
-positive if positive, else the first test) and `positive`. A test counts when it was negative, the first positive, or an
-already-positive person tested on the day of their first positive (joint find). Only people positive in this
-trace are followed (a negative here who turned positive later through another trace is not), and people of the
-trace who were later detected and traced again (restart) neither: their trace has its own plot.
+Everyone the lists of the trace started by detected case `root` found, up to `max_depth` steps: per person `depth`
+(shortest path from `root`), `finders` (people of this trace who found them: several = joint find), `neg_at` (empty,
+kept for the plot code), `time` (when this trace first found them; root: when detected) and `positive` (ever tested
+positive). Everyone found is followed (lists are made before the test), except people of the trace who were detected
+themselves (restart): their trace has its own plot.
 """
-function trace_members(root, tr, checks, ix, rowof; max_depth)
+function trace_members(root, tr, steps, ix, rowof; max_depth)
     members = Dict{Int32, Any}()
     r0 = rowof[root]
-    members[root] = (depth = 0, finders = Int32[], neg_at = Dict{Int32, Float64}(), time = tr.pos_time[r0], positive = true)
+    members[root] = (depth = 0, finders = Int32[], neg_at = Dict{Int32, Float64}(), time = tr.first_found[r0], positive = tr.positive[r0])
     queue = [root]
     while !isempty(queue)
         f = popfirst!(queue)
         d = members[f].depth
-        (d < max_depth && members[f].positive) || continue      # only positives of this trace are traced on
+        d < max_depth || continue
+        (f == root || !tr.own_trace[rowof[f]]) || continue          # restarts: own plot
         for i in get(ix, f, Int[])
-            q = Int32(checks.person[i])
+            q = Int32(steps.person[i])
             q == root && continue
-            res = checks.result[i]
-            rq = rowof[q]
-            if res == "already_positive"
-                floor(checks.time[i]) == floor(tr.pos_time[rq]) || continue     # later re-tests
-                haskey(members, q) && members[q].depth <= d && continue          # back-tests within this trace
-            end
-            pos = res != "negative"
+            t = steps.time[i]
             if haskey(members, q)
                 m = members[q]
                 f in m.finders || push!(m.finders, f)
-                pos || get!(m.neg_at, f, checks.time[i])
-                if pos && !m.positive        # negative earlier in this trace, positive now: trace on from here
-                    members[q] = (depth = d + 1, finders = m.finders, neg_at = m.neg_at, time = tr.pos_time[rq], positive = true)
-                    push!(queue, q)
-                end
+                t < m.time && (members[q] = merge(m, (time = t,)))
             else
-                members[q] = (depth = d + 1, finders = Int32[f], neg_at = pos ? Dict{Int32, Float64}() : Dict(f => checks.time[i]),
-                    time = pos ? tr.pos_time[rq] : checks.time[i], positive = pos)
+                members[q] = (depth = d + 1, finders = Int32[f], neg_at = Dict{Int32, Float64}(), time = t,
+                    positive = tr.positive[rowof[q]])
                 push!(queue, q)
             end
         end
@@ -174,25 +180,25 @@ function trace_members(root, tr, checks, ix, rowof; max_depth)
 end
 
 """
-    trace_plots_selection(tr, checks, plots; max_depth) -> Vector{(root, members)}
+    trace_plots_selection(tr, steps, plots; max_depth) -> Vector{(root, members)}
 
-Which traces to plot (`plots` from trace_run.jl): the cases listed in `plots.cases` if any, else the `plots.n`
+Which traces to plot (`plots` from tracing_config.jl): the cases listed in `plots.cases` if any, else the `plots.n`
 traces (detected cases with a trace of their own) ranked by `plots.rank_by` (:positives or :tested), keeping those
 with `plots.min_positives` to `plots.max_positives` positives and at most `plots.max_tested` people tested.
 """
-function trace_plots_selection(tr, checks, plots; max_depth)
-    ix = checks_by_finder(checks)
+function trace_plots_selection(tr, steps, plots; max_depth)
+    ix = finds_by_finder(steps)
     rowof = Dict(id => i for (i, id) in enumerate(tr.id))
     if !isempty(plots.cases)
         missing_cases = [c for c in plots.cases if !haskey(rowof, c) || !tr.own_trace[rowof[c]]]
         isempty(missing_cases) || @warn "Not detected cases with a trace of their own, skipped: $missing_cases"
-        return [(root = Int32(c), members = trace_members(Int32(c), tr, checks, ix, rowof; max_depth))
+        return [(root = Int32(c), members = trace_members(Int32(c), tr, steps, ix, rowof; max_depth))
                 for c in plots.cases if c ∉ missing_cases]
     end
     found = []
     for i in 1:GEMS.DataFrames.nrow(tr)
         tr.own_trace[i] || continue
-        m = trace_members(tr.id[i], tr, checks, ix, rowof; max_depth)
+        m = trace_members(tr.id[i], tr, steps, ix, rowof; max_depth)
         npos = count(v -> v.positive, values(m))
         (plots.min_positives <= npos <= plots.max_positives && length(m) <= plots.max_tested) || continue
         push!(found, (root = tr.id[i], members = m, npos = npos, ntested = length(m)))
@@ -254,7 +260,7 @@ function inferred_order(chain, tr)
     return order
 end
 
-# which traces get plots, unless trace_run.jl says otherwise
+# which traces get plots, unless tracing_config.jl says otherwise
 const DEFAULT_PLOTS = (n = 3, cases = Int[], rank_by = :positives, min_positives = 2, max_positives = 40, max_tested = 200,
                        labels = true)
 
@@ -297,7 +303,7 @@ function write_trace_labels(path, tr, root, members)
     names = trace_labels(root, members)
     pos = sort(collect(keys(names)), by = q -> (length(names[q]), names[q]))
     GEMS.CSV.write(path, GEMS.DataFrames.DataFrame(
-        letter = [names[q] for q in pos], id = pos, pos_time = [members[q].time for q in pos],
+        letter = [names[q] for q in pos], id = pos, found_time = [members[q].time for q in pos],
         depth = [members[q].depth for q in pos],
         found_by = [join([get(names, f, string(f)) for f in members[q].finders], ";") for q in pos],
         outcome = [outcome(tr[rowof[q], :]) for q in pos],
@@ -308,9 +314,10 @@ end
 """
     plot_trace(path, tr, root, members, startdate; inferred = false, labels = true)
 
-One trace (detected case `root` and everyone its trace tested, see `trace_members`), a row per person at the time
-of their first positive test (negatives: at their test, grey).
-Grey lines ("Found by"): which people of this trace tested whom (several for joint finds).
+One trace (detected case `root` and everyone its lists found, see `trace_members`), a row per person at the time
+this trace first found them (root: detected). Colour: outcome if ever positive, grey if tested negative only,
+hollow if never tested (released because their finder was negative, or test pending at the end).
+Grey lines ("Found by"): who found whom in this trace (several for joint finds).
 Coloured arrows ("Linked by tracing"): the inferred infector (green correct, red wrong).
 Dashed black arrows: the true infector, where tracing did not link it and it is in the plot.
 Positives carry letters (`labels`), A = the detected case; the key is written by `write_trace_labels`.
@@ -325,7 +332,7 @@ function plot_trace(path, tr, root, members, startdate; inferred = false, labels
     x(id) = members[id].time
     npos = count(q -> members[q].positive, rows)
     title = inferred ? "Inferred tree, trace of detected case $(root): $(npos) positives" :
-                       "Trace of detected case $(root): $(length(rows)) tested, $(npos) positive"
+                       "Trace of detected case $(root): $(length(rows)) found, $(npos) positive"
     p = P.plot(; title, yticks = false, legend = :outerright, yformatter = :plain,
         ylabel = inferred ? "Person (inferred tree order, loose ends at bottom)" : "Person (trace order)",
         xticks = chain_ticks(x.(rows)), minorgrid = step(chain_ticks(x.(rows))) == 1, minorticks = 2)
@@ -373,9 +380,12 @@ function plot_trace(path, tr, root, members, startdate; inferred = false, labels
         P.scatter!(p, isempty(ids) ? [NaN] : x.(ids), isempty(ids) ? [NaN] : [y[q] for q in ids];
             markercolor = hexcolor(color), markersize = 6, markerstrokewidth = 0, label = name)
     end
-    negatives = [q for q in rows if !members[q].positive]
+    negatives = [q for q in rows if !members[q].positive && tr.tests[rowof[q]] > 0]
     isempty(negatives) || P.scatter!(p, x.(negatives), [y[q] for q in negatives]; markercolor = hexcolor(NEGATIVE_COLOR),
         markersize = 5, markerstrokewidth = 0, label = "Tested negative")
+    untested = [q for q in rows if !members[q].positive && tr.tests[rowof[q]] == 0]
+    isempty(untested) || P.scatter!(p, x.(untested), [y[q] for q in untested]; markercolor = hexcolor("#FFFFFF"),
+        markerstrokecolor = hexcolor("#999999"), markerstrokewidth = 1, markersize = 5, label = "Not tested (released or pending)")
     isempty(earlier) || P.scatter!(p, first.(earlier), last.(earlier); markercolor = hexcolor("#FFFFFF"),
         markerstrokecolor = hexcolor("#999999"), markerstrokewidth = 1, markersize = 5, label = "Tested negative earlier")
     P.scatter!(p, [x(root)], [y[root]]; markercolor = hexcolor("#000000"), markershape = :star5, markersize = 10, label = "Detected case")
@@ -386,7 +396,7 @@ function plot_trace(path, tr, root, members, startdate; inferred = false, labels
         end
     end
     h = clamp(200 + 40 * length(rows), 800, 5000)      # ~40 px per person (capped)
-    p = P.plot(p; size = (2000, h), xlabel = "Time of positive test (negatives: of the test) (day, 0 = $(GEMS.Dates.dayname(startdate)))",
+    p = P.plot(p; size = (2000, h), xlabel = "Time found by this trace (day, 0 = $(GEMS.Dates.dayname(startdate)))",
         merge(PLOT_STYLE, (left_margin = 18 * P.mm,))...)
     isdefined(P, :GR) && P.GR.setarrowsize(ARROW_SIZE)
     P.savefig(p, path)
@@ -396,8 +406,8 @@ end
     write_tracing_report(dir, tr, spec; out = dir, plots = DEFAULT_PLOTS)
 
 Writes tracing_summary.txt and the tracing plots into `out` (default: the results folder `dir` of the run).
-Reads run_info.csv and infections.csv from `dir`, checks.csv from `out`.
-Which traces get plots: `plots` (see `trace_plots_selection` and the PLOTS block in trace_run.jl).
+Reads run_info.csv and infections.csv from `dir`, steps.csv (and isolation.csv if there) from `out`.
+Which traces get plots: `plots` (see `trace_plots_selection` and the PLOTS block in tracing_config.jl).
 """
 function write_tracing_report(dir, tr, spec::TracingSpec; out = dir, plots = DEFAULT_PLOTS)
     stamp("writing summary, outcome and timeline plots")
@@ -408,10 +418,12 @@ function write_tracing_report(dir, tr, spec::TracingSpec; out = dir, plots = DEF
     inf = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "infections.csv")))
     plot_tracing_outcomes(joinpath(out, "tracing_outcomes.png"), tr)
     plot_tracing_timeline(joinpath(out, "tracing_timeline.png"), tr, inf, startdate, last_day)
+    isfile(joinpath(out, "isolation.csv")) && plot_isolation(joinpath(out, "tracing_isolation.png"),
+        GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(out, "isolation.csv"))), startdate, last_day)
     foreach(f -> (startswith(f, "tracing_chain_") || startswith(f, "tracing_tree_") || startswith(f, "tracing_labels_")) && rm(joinpath(out, f)), readdir(out))   # old diagrams
     stamp("choosing traces to plot")
-    checks = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(out, "checks.csv")))
-    sel = trace_plots_selection(tr, checks, plots; max_depth = spec.max_depth)
+    steps = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(out, "steps.csv")))
+    sel = trace_plots_selection(tr, steps, plots; max_depth = spec.max_depth)
     stamp("trace and tree plots")
     for (k, s) in enumerate(sel)
         P.closeall()
@@ -421,6 +433,6 @@ function write_tracing_report(dir, tr, spec::TracingSpec; out = dir, plots = DEF
         write_trace_labels(joinpath(out, "tracing_labels_$(k).csv"), tr, s.root, s.members)
     end
     stamp("done")
-    println("Tracing report: tracing_summary.txt, tracing_outcomes.png, tracing_timeline.png, ",
+    println("Tracing report: tracing_summary.txt, tracing_outcomes.png, tracing_timeline.png, tracing_isolation.png, ",
         length(sel), " trace plots and their inferred trees")
 end

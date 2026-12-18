@@ -5,9 +5,10 @@
 # Run length, start date and seed come from config.toml ([Simulation] seed, StopCriterion limit).
 # Venue decisions: venues_config.jl. Venue machinery: lib/venues.jl.
 # Every contact of every infectious person is logged (lib/contacts.jl); needs transmission_prethinning = false.
-# Contact tracing (decisions in tracing_config.jl) runs during the run if LIVE_TRACING (output in <run>/trace),
-# and/or afterwards on the saved run if SAVE_CONTACTS:
-#   julia Scripts/trace_run.jl [results folder]
+# Contact tracing (decisions in tracing_config.jl, pipeline in lib/tracing.jl) runs during the run if TRACING_ON,
+# and can isolate the people it finds (ISOLATION below). Output in <run>/trace.
+
+T_START = time()                               # wall time per phase: timings.csv in the results folder
 
 import Pkg; Pkg.activate(@__DIR__)
 
@@ -20,12 +21,22 @@ include("lib/runs.jl")                         # results folder names
 include("lib/contacts.jl")                     # contact log, save_run
 include("lib/report.jl")                       # write_report: summary.txt and plots
 include("lib/tracing.jl")
-include("lib/live_tracing.jl")                 # tracing during the run
+include("lib/live_tracing.jl")                 # feeds tracing during the run
+include("lib/tracing_strategies.jl")           # tracing steps as GEMS events, isolation
 include("lib/tracing_plots.jl")
-include("tracing_config.jl")                   # TRACING and PLOTS (shared with trace_run.jl)
+include("tracing_config.jl")                   # TRACING and PLOTS
 
-LIVE_TRACING  = true     # trace during the run (results/<run>/trace)
-SAVE_CONTACTS = false    # write contacts.csv (large; needed to re-trace the run later with trace_run.jl)
+TRACING_ON    = true     # trace during the run (results/<run>/trace)
+SAVE_CONTACTS = false    # write contacts.csv (large; for analysis only)
+
+# isolation of the people tracing finds (household quarantine; fields explained in lib/tracing_strategies.jl)
+ISOLATION = IsolationSpec(
+    on         = true,   # false: tracing runs the same but changes nothing in the simulation (comparison runs)
+    compliance = 1.0,    # chance that a person isolates when asked, drawn once per person
+)
+
+times = PhaseTimes(T_START)
+lap!(times, "load packages and scripts")
 
 const CONFIG = joinpath(@__DIR__, "config.toml")
 
@@ -43,8 +54,10 @@ print_venue_summary(sim, VENUES, state)
 install_daily_hook!(sim, VENUES, state, rng; attendance_log = attendance_log, visits = visits)  # refill at the end of every tick
 
 # contact log: every contact of every infectious person (fed to live tracing and/or saved)
-contact_log = (LIVE_TRACING || SAVE_CONTACTS) ? enable_contact_log!(sim) : nothing
-live = LIVE_TRACING ? enable_live_tracing!(sim, TRACING, contact_log; keep_contacts = SAVE_CONTACTS) : nothing
+contact_log = (TRACING_ON || SAVE_CONTACTS) ? enable_contact_log!(sim) : nothing
+live = TRACING_ON ? enable_live_tracing!(sim, TRACING, ISOLATION, contact_log; keep_contacts = SAVE_CONTACTS) : nothing
+
+lap!(times, "build (population, venues)")
 
 # run
 t0 = time()
@@ -52,6 +65,7 @@ run!(sim)
 println("Ran $(tick(sim)) days in $(round(time() - t0, digits = 1)) s")
 disable_contact_log!()
 SAVE_CONTACTS && println("Contacts logged: ", length(contact_log))
+lap!(times, TRACING_ON ? "simulation (incl. tracing)" : "simulation")
 
 # results: infections per setting type (settingchar, e.g. 'h' household, 'n' nightclub)
 inf = infections(sim)
@@ -62,22 +76,30 @@ end
 println("\nAttendees per day (start date $(sim.startdate)):")
 print_attendance_log(attendance_log)
 
-# save what contact tracing needs; trace it with: julia Scripts/trace_run.jl
+# save the run (infections, venue visits, run info; contacts.csv if SAVE_CONTACTS)
 seed = get(get(GEMS.TOML.parsefile(CONFIG), "Simulation", Dict()), "seed", "not set in config")
 results_dir = save_run(sim, visits, SAVE_CONTACTS ? contact_log : nothing; seed = seed)
 println("\nSaved to ", results_dir)
+lap!(times, "results and saving")
 
 # report: summary.txt, epidemic_overview.png, cases_by_setting.png (redraw later: julia Scripts/report_run.jl)
 write_report(results_dir; inf = inf, visits = visits, popsize = length(individuals(population(sim))),
     startdate = sim.startdate, end_tick = Int(tick(sim)), seed = seed)
+lap!(times, "report")
 
-# live tracing results: traced.csv, checks.csv, tracing_summary.txt and plots in <run>/trace
-if LIVE_TRACING
+# tracing results in <run>/trace: traced.csv, checks.csv, steps.csv, isolation.csv, tracing_summary.txt and plots
+if TRACING_ON
     trace_dir = joinpath(results_dir, "trace")
     mkpath(trace_dir)
-    traced, checks = finish_live_tracing(live)
+    traced, checks, steps, isolation = finish_live_tracing(live)
     GEMS.CSV.write(joinpath(trace_dir, "traced.csv"), traced)
     GEMS.CSV.write(joinpath(trace_dir, "checks.csv"), checks)
+    GEMS.CSV.write(joinpath(trace_dir, "steps.csv"), steps)
+    GEMS.CSV.write(joinpath(trace_dir, "isolation.csv"), isolation)
     print_tracing_summary(traced)
+    print_isolation_summary(traced)
     write_tracing_report(results_dir, traced, TRACING; out = trace_dir, plots = PLOTS)
 end
+TRACING_ON && lap!(times, "tracing output and plots")
+
+write_phase_times(joinpath(results_dir, "timings.csv"), times)
