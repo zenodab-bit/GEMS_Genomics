@@ -206,3 +206,5 @@ A first short run with isolation worked end to end: isolated people caused no in
 **Decision:** the same two people meeting on one day at several levels of one place (for example office and department, or class and school) now count as one meeting, kept at the most specific level they share, so they get one chance to be found. These levels are one place seen at different detail, not separate places. Meetings in different kinds of places on the same day (household, school, work, each venue type) still count separately.
 
 **Decision:** tests can only be positive a set number of days after infection (a user parameter, zero by default). Before that, an infected person tests as not infected. The "truly infected" columns in the outputs are unchanged.
+
+**Decision:** whether a person follows isolation is now set at the start of the run instead of the first time they are asked. Every person gets a random number at setup, stored on the person, and complies if it is below the compliance chance (one chance shared by everyone). With the same seed the same people are the compliant ones in every run, so raising the chance only adds people, which keeps comparisons clean.

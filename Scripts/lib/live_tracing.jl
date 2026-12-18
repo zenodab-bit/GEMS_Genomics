@@ -18,8 +18,10 @@
     IsolationSpec
 
 - `on`: isolate the people tracing finds (false: tracing runs the same, but changes nothing in the simulation)
-- `compliance`: chance that a person isolates when asked; drawn once per person (with tracing's own RNG),
-  so someone who does not comply never does. Non-compliers are still found, listed and tested.
+- `compliance`: chance that a person isolates when asked. Every person gets a uniform number u in [0, 1) at setup
+  (tracing's own RNG, stored in GEMS's `mandate_compliance` field) and complies if u < `compliance`, so someone who
+  does not comply never does, and with the same seed a higher `compliance` only adds people. Non-compliers are
+  still found, listed and tested.
 """
 Base.@kwdef struct IsolationSpec
     on::Bool = true
@@ -41,7 +43,7 @@ mutable struct LiveTracing
     contacts_read::Vector{Int}       # per thread: contact rows already fed
     infections_read::Vector{Int}     # per thread: infection log rows already fed
     min_tick::Int                    # earliest tick a step may be queued for now
-    complies::Dict{Int32, Bool}      # drawn once per person
+    complies::Dict{Int32, Bool}      # people asked to isolate => whether they complied
     open_isolation::Dict{Int32, Int} # person => first day of their current isolation
     isolations::Vector{NTuple{3, Int}}   # (person, first day, day of release) of finished isolations
 end
@@ -60,6 +62,9 @@ function enable_live_tracing!(sim, spec::TracingSpec, iso, clog::ContactLog; kee
     lt.st.schedule = (t, p, kind, token) -> schedule_step!(lt, t, p, kind, token)
     lt.st.isolate = (p, t) -> isolate!(lt, p)
     lt.st.release = (p, t) -> release!(lt, p)
+    for ind in GEMS.individuals(GEMS.population(sim))    # compliance number per person, drawn at setup
+        GEMS.mandate_compliance!(ind, rand(lt.st.rng, Float32))
+    end
     enable_detection!(lt)
     previous = stepmod(sim)
     stepmod!(sim, s -> (previous(s); live_trace_day!(lt, s)))
@@ -172,9 +177,10 @@ function schedule_step!(lt::LiveTracing, t::Float64, p::Int32, kind::Symbol, tok
     return nothing
 end
 
-# whether `p` complies with isolation (drawn once)
-complies!(lt::LiveTracing, p::Int32) =
-    get!(() -> rand(lt.st.rng) < lt.iso.compliance, lt.complies, p)
+# whether `p` complies with isolation (their setup number u < compliance); recorded for the summary
+complies!(lt::LiveTracing, p::Int32) = get!(lt.complies, p) do
+    GEMS.mandate_compliance(GEMS.get_individual_by_id(GEMS.population(lt.sim), p)) < lt.iso.compliance
+end
 
 """
     isolate!(lt, p) -> Bool
