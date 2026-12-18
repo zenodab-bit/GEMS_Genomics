@@ -1,11 +1,11 @@
-# Pictures and a summary file of one tracing run (traced.csv), written next to it.
+# Pictures and a summary file of one tracing run, written into the run's trace folder by write_live_tracing.
 # Uses the house plot style from report.jl (P, PLOT_STYLE, day axis helpers), so include that first.
 #
 # - tracing_summary.txt         tracing parameters and the numbers simulation.jl prints
 # - tracing_outcomes.png        positives found per depth, split by how their infector was inferred
 # - tracing_timeline.png        per day: true new infections, people first found, positives found
-# - tracing_isolation.png       people in isolation per day (needs isolation.csv)
-# - tracing_chain_<k>.png       one trace (a detected case and everyone its lists found, up to max_depth; needs steps.csv):
+# - tracing_isolation.png       people in isolation per day
+# - tracing_chain_<k>.png       one trace (a detected case and everyone its lists found, up to max_depth):
 #                               who found whom (dot at the find time), negatives in grey, inferred vs true infectors
 # - tracing_tree_<k>.png        the positives of trace k, ordered by the inferred infection tree
 # - tracing_labels_<k>.csv      key of the letters on the positives of trace k (same letters in both plots)
@@ -29,15 +29,10 @@ function outcome(row)
     row.unknown_reason == "multiple_sources" && return "Unknown: multiple sources"
     return "No link found"
 end
-const OUTCOME_COLOR = Dict(OUTCOMES)
 
 # hex string -> colour object; passed as line, fill and marker colour so no default palette can step in
 hexcolor(h) = P.RGB(parse(Int, h[2:3]; base = 16) / 255, parse(Int, h[4:5]; base = 16) / 255,
                     parse(Int, h[6:7]; base = 16) / 255)
-
-# x ticks: every day for runs up to a month, else weekly
-day_ticks(last_day) = last_day <= 31 ? (0:last_day) : (0:7:last_day)
-tracing_day_label(startdate) = "Day (0 = $(GEMS.Dates.dayname(startdate)))"
 
 """
     write_tracing_summary(path, tr, spec)
@@ -99,13 +94,14 @@ function plot_tracing_timeline(path, tr, inf, startdate, last_day)
     found = daily_counts(floor.(Int, tr.pos_time[tr.positive]), last_day)
     detected = daily_counts(floor.(Int, tr.first_found[tr.found_via .== "detected"]), last_day)
     p = P.plot(title = "Infections and what tracing sees", ylabel = "People per day",
-        xlims = (-0.5, last_day + 0.5), xticks = day_ticks(last_day), legend = :topright, yformatter = :plain)
+        xlims = (-0.5, last_day + 0.5), legend = :topright, yformatter = :plain)
     add_weekends!(p, startdate, last_day)
+    sunday_ticks!(p, startdate, last_day)
     P.plot!(p, days, true_new; linecolor = hexcolor(LINE_COLOR), linewidth = 2, label = "True new infections")
     P.plot!(p, days, tested; linecolor = hexcolor("#999999"), linewidth = 2, label = "Found for the first time")
     P.plot!(p, days, found; linecolor = hexcolor("#009E73"), linewidth = 2, label = "Positives found")
     P.plot!(p, days, detected; linecolor = hexcolor("#D55E00"), linewidth = 2, linestyle = :dash, label = "Detected cases (chain starts)")
-    p = P.plot(p; size = (1200, 700), xlabel = tracing_day_label(startdate), PLOT_STYLE...)
+    p = P.plot(p; size = (1200, 700), xlabel = day_label(startdate), PLOT_STYLE...)
     P.savefig(p, path)
 end
 
@@ -116,10 +112,11 @@ People in isolation per day (isolation.csv).
 """
 function plot_isolation(path, iso, startdate, last_day)
     p = P.plot(title = "People in isolation", ylabel = "People", xlims = (-0.5, last_day + 0.5),
-        xticks = day_ticks(last_day), legend = false, yformatter = :plain)
+        legend = false, yformatter = :plain)
     add_weekends!(p, startdate, last_day)
+    sunday_ticks!(p, startdate, last_day)
     P.plot!(p, iso.day, iso.isolated; linecolor = hexcolor(LINE_COLOR), linewidth = 2, label = "")
-    p = P.plot(p; size = (1200, 700), xlabel = tracing_day_label(startdate), PLOT_STYLE...)
+    p = P.plot(p; size = (1200, 700), xlabel = day_label(startdate), PLOT_STYLE...)
     P.savefig(p, path)
 end
 
@@ -260,10 +257,6 @@ function inferred_order(chain, tr)
     return order
 end
 
-# which traces get plots, unless tracing_config.jl says otherwise
-const DEFAULT_PLOTS = (n = 3, cases = Int[], rank_by = :positives, min_positives = 2, max_positives = 40, max_tested = 200,
-                       labels = true)
-
 # simple open arrowheads; their size is set with GR.setarrowsize (GR ignores the head length/width of P.arrow)
 const SMALL_ARROW = P.arrow(:simple, :head)
 const ARROW_SIZE = 0.6
@@ -403,34 +396,27 @@ function plot_trace(path, tr, root, members, startdate; inferred = false, labels
 end
 
 """
-    write_tracing_report(dir, tr, spec; out = dir, plots = DEFAULT_PLOTS)
+    write_tracing_report(dir, tr, spec; inf, startdate, last_day, steps, iso, plots)
 
-Writes tracing_summary.txt and the tracing plots into `out` (default: the results folder `dir` of the run).
-Reads run_info.csv and infections.csv from `dir`, steps.csv (and isolation.csv if there) from `out`.
-Which traces get plots: `plots` (see `trace_plots_selection` and the PLOTS block in tracing_config.jl).
+Writes tracing_summary.txt and the tracing plots into `dir` (the run's trace folder), from the run's tables:
+infections `inf`, tracing `steps` and `iso` (people in isolation per day).
+Which traces get plots: `plots` (PLOTS in tracing_config.jl; see `trace_plots_selection`).
 """
-function write_tracing_report(dir, tr, spec::TracingSpec; out = dir, plots = DEFAULT_PLOTS)
+function write_tracing_report(dir, tr, spec::TracingSpec; inf, startdate, last_day, steps, iso, plots)
     stamp("writing summary, outcome and timeline plots")
-    write_tracing_summary(joinpath(out, "tracing_summary.txt"), tr, spec)
-    info = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "run_info.csv")))
-    startdate = GEMS.Dates.Date(string(info[1, "startdate"]))
-    last_day = Int(info[1, "end_tick"]) - 1
-    inf = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "infections.csv")))
-    plot_tracing_outcomes(joinpath(out, "tracing_outcomes.png"), tr)
-    plot_tracing_timeline(joinpath(out, "tracing_timeline.png"), tr, inf, startdate, last_day)
-    isfile(joinpath(out, "isolation.csv")) && plot_isolation(joinpath(out, "tracing_isolation.png"),
-        GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(out, "isolation.csv"))), startdate, last_day)
-    foreach(f -> (startswith(f, "tracing_chain_") || startswith(f, "tracing_tree_") || startswith(f, "tracing_labels_")) && rm(joinpath(out, f)), readdir(out))   # old diagrams
+    write_tracing_summary(joinpath(dir, "tracing_summary.txt"), tr, spec)
+    plot_tracing_outcomes(joinpath(dir, "tracing_outcomes.png"), tr)
+    plot_tracing_timeline(joinpath(dir, "tracing_timeline.png"), tr, inf, startdate, last_day)
+    plot_isolation(joinpath(dir, "tracing_isolation.png"), iso, startdate, last_day)
     stamp("choosing traces to plot")
-    steps = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(out, "steps.csv")))
     sel = trace_plots_selection(tr, steps, plots; max_depth = spec.max_depth)
     stamp("trace and tree plots")
     for (k, s) in enumerate(sel)
         P.closeall()
-        plot_trace(joinpath(out, "tracing_chain_$(k).png"), tr, s.root, s.members, startdate; plots.labels)
+        plot_trace(joinpath(dir, "tracing_chain_$(k).png"), tr, s.root, s.members, startdate; plots.labels)
         P.closeall()
-        plot_trace(joinpath(out, "tracing_tree_$(k).png"), tr, s.root, s.members, startdate; inferred = true, plots.labels)
-        write_trace_labels(joinpath(out, "tracing_labels_$(k).csv"), tr, s.root, s.members)
+        plot_trace(joinpath(dir, "tracing_tree_$(k).png"), tr, s.root, s.members, startdate; inferred = true, plots.labels)
+        write_trace_labels(joinpath(dir, "tracing_labels_$(k).csv"), tr, s.root, s.members)
     end
     stamp("done")
     println("Tracing report: tracing_summary.txt, tracing_outcomes.png, tracing_timeline.png, tracing_isolation.png, ",

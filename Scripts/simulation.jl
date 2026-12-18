@@ -1,4 +1,4 @@
-# Runs a simulation on the Düsseldorf population with temporary venues and saves it for contact tracing.
+# Runs a simulation on the Düsseldorf population with temporary venues, traces contacts during the run and saves it.
 #
 #   julia Scripts/simulation.jl
 #
@@ -14,22 +14,21 @@ import Pkg; Pkg.activate(@__DIR__)
 
 using GEMS
 
-include("venue_types.jl")                  # NightClub, Shop structs
+include("lib/runs.jl")                         # results folders, save_run, timings
+include("venue_types.jl")                      # NightClub, Shop structs
 include("lib/venues.jl")
 include("venues_config.jl")
-include("lib/runs.jl")                         # results folder names
-include("lib/contacts.jl")                     # contact log, save_run
+include("lib/contacts.jl")                     # contact log
 include("lib/report.jl")                       # write_report: summary.txt and plots
 include("lib/tracing.jl")
-include("lib/live_tracing.jl")                 # feeds tracing during the run
-include("lib/tracing_strategies.jl")           # tracing steps as GEMS events, isolation
+include("lib/live_tracing.jl")                 # tracing during the run: GEMS events, isolation, output
 include("lib/tracing_plots.jl")
 include("tracing_config.jl")                   # TRACING and PLOTS
 
 TRACING_ON    = true     # trace during the run (results/<run>/trace)
 SAVE_CONTACTS = false    # write contacts.csv (large; for analysis only)
 
-# isolation of the people tracing finds (household quarantine; fields explained in lib/tracing_strategies.jl)
+# isolation of the people tracing finds (household quarantine; fields explained in lib/live_tracing.jl)
 ISOLATION = IsolationSpec(
     on         = true,   # false: tracing runs the same but changes nothing in the simulation (comparison runs)
     compliance = 1.0,    # chance that a person isolates when asked, drawn once per person
@@ -44,14 +43,8 @@ const CONFIG = joinpath(@__DIR__, "config.toml")
 sim = Simulation(configfile = CONFIG, population = "DUS")
 println("Population: ", size(population(sim)))
 
-# venues
-rng   = GEMS.rng(sim)                       # GEMS's own RNG: one seed (config) for everything
-state = create_venues!(sim, VENUES)
-attendance_log = NamedTuple[]                                      # attendees per day and type
-visits = VenueVisits()                                             # who went where, for tracing
-fill_all_venues!(sim, VENUES, state, rng, tick(sim); attendance_log = attendance_log, visits = visits)  # first tick
-print_venue_summary(sim, VENUES, state)
-install_daily_hook!(sim, VENUES, state, rng; attendance_log = attendance_log, visits = visits)  # refill at the end of every tick
+# venues: created, filled for the first tick, refilled at the end of every tick
+(; attendance_log, visits) = setup_venues!(sim, VENUES)
 
 # contact log: every contact of every infectious person (fed to live tracing and/or saved)
 contact_log = (TRACING_ON || SAVE_CONTACTS) ? enable_contact_log!(sim) : nothing
@@ -88,18 +81,7 @@ write_report(results_dir; inf = inf, visits = visits, popsize = length(individua
 lap!(times, "report")
 
 # tracing results in <run>/trace: traced.csv, checks.csv, steps.csv, isolation.csv, tracing_summary.txt and plots
-if TRACING_ON
-    trace_dir = joinpath(results_dir, "trace")
-    mkpath(trace_dir)
-    traced, checks, steps, isolation = finish_live_tracing(live)
-    GEMS.CSV.write(joinpath(trace_dir, "traced.csv"), traced)
-    GEMS.CSV.write(joinpath(trace_dir, "checks.csv"), checks)
-    GEMS.CSV.write(joinpath(trace_dir, "steps.csv"), steps)
-    GEMS.CSV.write(joinpath(trace_dir, "isolation.csv"), isolation)
-    print_tracing_summary(traced)
-    print_isolation_summary(traced)
-    write_tracing_report(results_dir, traced, TRACING; out = trace_dir, plots = PLOTS)
-end
+TRACING_ON && write_live_tracing(results_dir, live; inf = inf, plots = PLOTS)
 TRACING_ON && lap!(times, "tracing output and plots")
 
 write_phase_times(joinpath(results_dir, "timings.csv"), times)

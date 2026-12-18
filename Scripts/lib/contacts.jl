@@ -1,6 +1,6 @@
 # Contact log: every contact an infectious person makes during the run, whether it infected or not.
-# The basis for contact tracing (tracing.jl). Uses GEMS.CONTACT_HOOK (src/simulation/infections.jl).
-# Also holds save_run, which writes everything a run leaves for tracing and the report.
+# Feeds live tracing (live_tracing.jl) and, if SAVE_CONTACTS, contacts.csv (analysis only).
+# Uses GEMS.CONTACT_HOOK (src/simulation/infections.jl).
 #
 # Needs `transmission_prethinning = false` in config.toml: with prethinning on, GEMS draws only the
 # contacts that might transmit (about beta of them), so the log would miss most contacts.
@@ -71,28 +71,4 @@ function contact_table(log::ContactLog)
         setting_type  = [r.setting_type for r in rows],
         setting_id    = [r.setting_id for r in rows],
         infected      = [r.infected for r in rows])
-end
-
-###
-### SAVING A RUN
-###
-
-"""
-    save_run(sim, visits, contacts; seed = "not set", dir = new_results_dir())
-
-Writes what tracing and report_run.jl need, into a new folder (`new_results_dir`, lib/runs.jl): `infections.csv`, `contacts.csv` (not if `contacts` is
-`nothing`: the run can't be traced afterwards), `venue_visits.csv` and `run_info.csv` (last tick,
-start date, population size, seed). Returns the folder.
-"""
-function save_run(sim, visits::VenueVisits, contacts::Union{ContactLog, Nothing}; seed = "not set",
-        dir = new_results_dir())
-    mkpath(dir)
-    GEMS.CSV.write(joinpath(dir, "infections.csv"), infections(sim))
-    contacts === nothing || GEMS.CSV.write(joinpath(dir, "contacts.csv"), contact_table(contacts))
-    save_visits(joinpath(dir, "venue_visits.csv"), visits)
-    GEMS.CSV.write(joinpath(dir, "run_info.csv"),
-        GEMS.DataFrames.DataFrame(end_tick = [Int(tick(sim))], startdate = [sim.startdate],
-            popsize = [length(individuals(population(sim)))], seed = [string(seed)],
-            prethinning = [sim.prethinning], contacts_saved = [contacts !== nothing]))
-    return dir
 end

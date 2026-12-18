@@ -1,4 +1,4 @@
-# Contact tracing with isolation, run during the simulation (driver: live_tracing.jl and tracing_strategies.jl).
+# Contact tracing with isolation, run during the simulation (driver: live_tracing.jl).
 # This file is the tracer itself: what it knows, the pipeline rules and the output tables. It never touches the
 # simulation; the driver feeds it each day and runs its steps through GEMS's event queue.
 # User decisions: TRACING in tracing_config.jl (TracingSpec below), ISOLATION in simulation.jl.
@@ -675,10 +675,4 @@ function print_tracing_summary(tr; io = stdout)
         f.on && println(io, "  released because their finder tested negative: ", f.released, " (", f.infected, " truly infected)")
     end
     println(io, "Note: the contact log only holds meetings where one side was infectious (backward tracing looks better than it is).")
-end
-
-# progress line with the clock time, shown at once (long runs)
-function stamp(msg)
-    println(GEMS.Dates.format(GEMS.Dates.now(), "HH:MM:SS"), "  ", msg)
-    flush(stdout)
 end

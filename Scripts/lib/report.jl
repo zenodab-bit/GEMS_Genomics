@@ -1,7 +1,7 @@
 # Run report: plots and a readable summary of one simulation run.
 #
-# Called at the end of simulation.jl. Works only from tables (infections, venue visits), so it
-# could later also run on a saved results folder.
+# Called at the end of simulation.jl. Works only from tables (infections, venue visits), so
+# report_run.jl can redraw it from a saved results folder (load_run).
 #
 # Writes into the results folder:
 # - summary.txt              run info, global metrics, infections by setting, venue table (also printed)
@@ -355,7 +355,7 @@ end
 """
     load_run(dir)
 
-Reads what `save_run` (contacts.jl) wrote into `dir`: the infections table, venue visits and
+Reads what `save_run` (runs.jl) wrote into `dir`: the infections table, venue visits and
 run info (end tick, start date, and population size and seed if saved). Returns a NamedTuple
 with the keyword arguments of `write_report`.
 """

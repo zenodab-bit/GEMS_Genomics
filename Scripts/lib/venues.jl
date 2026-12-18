@@ -256,6 +256,24 @@ function install_daily_hook!(sim, specs, state, rng; attendance_log = nothing, v
 end
 
 """
+    setup_venues!(sim, specs) -> (; state, attendance_log, visits)
+
+All venue work before `run!(sim)`: creates the venues of every enabled spec, fills them for the first tick, prints a
+summary and installs the daily refill. Draws use GEMS's own RNG (one seed in config.toml for everything).
+`attendance_log`: attendees per day and type; `visits`: who went where (report, venue_visits.csv).
+"""
+function setup_venues!(sim, specs)
+    rng = GEMS.rng(sim)
+    state = create_venues!(sim, specs)
+    attendance_log = NamedTuple[]
+    visits = VenueVisits()
+    fill_all_venues!(sim, specs, state, rng, tick(sim); attendance_log = attendance_log, visits = visits)
+    print_venue_summary(sim, specs, state)
+    install_daily_hook!(sim, specs, state, rng; attendance_log = attendance_log, visits = visits)
+    return (; state, attendance_log, visits)
+end
+
+"""
     print_venue_summary(sim, specs, state)
 
 One line per enabled venue type: venues, pool, attendees now, min/max per venue.
