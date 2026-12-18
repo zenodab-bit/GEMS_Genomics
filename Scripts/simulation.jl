@@ -48,7 +48,8 @@ println("Population: ", size(population(sim)))
 
 # contact log: every contact of every infectious person (fed to live tracing and/or saved)
 contact_log = (TRACING_ON || SAVE_CONTACTS) ? enable_contact_log!(sim) : nothing
-live = TRACING_ON ? enable_live_tracing!(sim, TRACING, ISOLATION, contact_log; keep_contacts = SAVE_CONTACTS) : nothing
+live = TRACING_ON ? enable_live_tracing!(sim, TRACING, ISOLATION, contact_log;
+    keep_contacts = SAVE_CONTACTS, visits = visits) : nothing
 
 lap!(times, "build (population, venues)")
 

@@ -6,12 +6,16 @@
 # Pipeline, per person P (times are fractional days; a step runs on its day, the time rounded down):
 # 1. P is found: detected (GEMS SymptomTrigger at symptom onset, then with `detect_prob`, `detect_delay` days later;
 #    placeholder start) or named by someone's contact list.
-# 2. `find_delay` (X) days later P is isolated (household only; see ISOLATION) and P's contact list is made:
+# 2. `find_delay` (X) days later (more if the tracing queue is full, 7.) P is isolated (household only; see ISOLATION)
+#    and P's contact list is made:
 #    meetings from P's symptom onset - `max_incubation` to yesterday if P has a known onset, else the last
 #    `no_onset_lookback` days (never more than `max_lookback` days). Each meeting is found with its setting type's
-#    chance, halved every `recall_half_life` days of the meeting's age (except `recall_exempt` types). Everyone found starts at 1,
+#    chance, halved every `recall_half_life` days of the meeting's age (except `recall_exempt` types); meetings so old that
+#    this chance is below `min_find_chance` are not looked at (an automatic lookback per setting type). Everyone found starts at 1,
 #    up to `max_depth` steps from a detected case.
-# 3. `test_delay` (Y) days after isolation P is tested ("currently infected": from infection + `test_lag` to
+#    `extra_contacts`: the log only has meetings where one side was infectious, so the list can add found contacts
+#    drawn at listing for the meetings the log cannot have (EXTRA CONTACTS below).
+# 3. `test_delay` (Y) days after isolation (more if the test queue is full, 7.) P is tested ("currently infected": from infection + `test_lag` to
 #    recovery, with `sensitivity` and `specificity`). Negative: released. Positive: stays isolated, retested every
 #    `retest_interval` days until negative.
 # 4. Found again while waiting for the test: only a meeting LATER than the latest known one moves the test
@@ -26,9 +30,12 @@
 #    window and A's window starts at least a day before it. One direction fits: that one (decided_by "windows").
 #    None: no link. Both: the earlier sick day (onset, else test) is the infector (decided_by "guess");
 #    same day: unknown: direction. A second, different source: unknown: multiple_sources.
+# 7. Capacity (`trace_capacity`, `test_capacity`, per day): steps beyond it wait in a queue (QUEUES below), in the
+#    order `queue_order`; a step waiting longer than `max_wait` days is given up and the person released. With a
+#    trace capacity the test is timed from the actual isolation (isolation + Y), not from the find.
 #
 # Tracing's random draws come from its own RNG (`seed`); the simulation's draws are never touched.
-# Known limitation: the contact log only has meetings where one side was infectious.
+# Known limitation: the contact log only has meetings where one side was infectious (`extra_contacts` adds the rest).
 
 """
     TracingSpec
@@ -59,29 +66,48 @@ All user decisions for contact tracing (see the pipeline above).
 - `recall_exempt`: setting types that never fade (leaf types, e.g. Household)
 - `max_lookback`: hard cutoff: contact lists never go back more than this many days, and older meetings are
   dropped from memory (nothing = no cutoff)
+- `min_find_chance`: automatic lookback: a meeting whose finding chance (setting chance x recall fading) is below
+  this is not looked at, so a setting type with chance p is listed back h x log2(p / this) days (h =
+  `recall_half_life`); types that never fade only by `max_lookback`; a type with chance below it never.
+  nothing = off
 - `seed`: seed of tracing's own RNG; never touches the simulation. `nothing`: drawn at random (and shown in
   tracing_summary.txt, so the run can be repeated)
+- `trace_capacity`: isolations + contact lists per day (nothing = unlimited); the rest wait in a queue, free.
+  With it, the test is timed from the actual isolation (isolation + Y) instead of from the find (found + X + Y)
+- `test_capacity`: tests + retests per day (nothing = unlimited); the rest wait in a queue (still isolated)
+- `queue_order`: who goes first when a queue is longer than the capacity: :depth (detected cases first, then by
+  depth, then earliest due), :fifo (earliest due), :recent (latest due first)
+- `max_wait`: a queued step that has waited longer than this many days is given up ("expired" in steps.csv): the
+  person is released (an isolation that only adds a contact list is just dropped). nothing = wait forever
+- `extra_contacts`: found contacts drawn at listing for the meetings the contact log cannot have (EXTRA CONTACTS):
+  :off, :count (drawn and counted in the summary, but the list uses the log only; same outcomes as :off), :on
 """
 Base.@kwdef struct TracingSpec
-    settings::Dict{DataType, Float64}
+    detect_prob::Float64 = 1.0
+    detect_delay::Float64 = 2.0
     find_delay::Float64 = 1.0
     test_delay::Float64 = 1.0
     retest_interval::Float64 = 2.0
-    max_incubation::Int = 7
-    min_incubation::Int = 0
-    presymptomatic::Int = 1
-    no_onset_lookback::Int = 10
-    max_infection_days::Int = 16
     max_depth::Int = 3
-    detect_prob::Float64 = 1.0
-    detect_delay::Float64 = 2.0
+    trace_capacity::Union{Nothing, Int} = nothing
+    test_capacity::Union{Nothing, Int} = nothing
+    queue_order::Symbol = :depth
+    max_wait::Union{Nothing, Float64} = nothing
+    settings::Dict{DataType, Float64}
+    recall_half_life::Union{Nothing, Float64} = nothing
+    recall_exempt::Vector{DataType} = DataType[Household]
+    extra_contacts::Symbol = :off
+    max_incubation::Int = 7
+    no_onset_lookback::Int = 10
+    min_find_chance::Union{Nothing, Float64} = nothing
+    max_lookback::Union{Nothing, Int} = nothing
     test_lag::Float64 = 0.0
     sensitivity::Float64 = 1.0
     specificity::Float64 = 1.0
     cancel_on_finder_negative::Union{Bool, Symbol} = :asymptomatic
-    recall_half_life::Union{Nothing, Float64} = nothing
-    recall_exempt::Vector{DataType} = DataType[Household]
-    max_lookback::Union{Nothing, Int} = nothing
+    min_incubation::Int = 0
+    max_infection_days::Int = 16
+    presymptomatic::Int = 1
     seed::Union{Nothing, Int} = nothing
 end
 
@@ -181,6 +207,38 @@ function find_prob_by_char(spec::TracingSpec)
     return probs
 end
 
+"""
+    lookback_cutoff(spec, p, fades) -> Float64
+
+The oldest meeting age (days before the contact list) still looked at for a setting type with finding chance `p`
+(`min_find_chance`): h x log2(p / min_find_chance) if it fades, Inf if not (or no threshold, or p = 0, whose meetings
+are never found anyway), -1 if p is below the threshold. `max_lookback` applies on top.
+"""
+function lookback_cutoff(spec::TracingSpec, p::Real, fades::Bool)
+    t, h = spec.min_find_chance, spec.recall_half_life
+    (t === nothing || t <= 0 || p <= 0) && return Inf
+    p < t && return -1.0
+    (h === nothing || !fades) && return Inf
+    return h * log2(p / t)
+end
+
+# `lookback_cutoff` per log char
+cutoff_by_char(spec::TracingSpec) = (ex = exempt_chars(spec);
+    Dict(ch => lookback_cutoff(spec, p, !(ch in ex)) for (ch, p) in find_prob_by_char(spec)))
+
+"""
+    lookback_days(spec, T) -> String
+
+How far back contact lists look for leaf setting type `T` (for the summary).
+"""
+function lookback_days(spec::TracingSpec, T)
+    c = lookback_cutoff(spec, get(spec.settings, T, 0.0), !(T in spec.recall_exempt))
+    c < 0 && return "never (chance below min_find_chance)"
+    lb = spec.max_lookback === nothing ? Inf : Float64(spec.max_lookback)
+    d = min(c, lb)
+    return isinf(d) ? "no limit" : string(floor(Int, d), " days", c < lb ? " (min_find_chance)" : " (max_lookback)")
+end
+
 # log chars whose meetings never fade (`recall_exempt`, container levels follow their leaf type)
 exempt_chars(spec::TracingSpec) =
     Set(ch for (T, ch) in merge(BUILTIN_TYPE_CHARS, GEMS.SETTING_TYPE_CHARS) if _leaf(T) in spec.recall_exempt)
@@ -192,6 +250,7 @@ exempt_chars(spec::TracingSpec) =
 # what the infection log says about a person (first infection only)
 struct InfectionInfo
     tick::Int16          # infection tick
+    infectious::Int16    # infectiousness onset tick
     onset::Int16         # symptom onset, -1 if none
     recovery::Int16      # recovery tick, -1 if none (e.g. death)
     infector::Int32      # true infector, -1 for seeds
@@ -246,7 +305,8 @@ end
 struct StepRecord
     time::Float64
     person::Int32
-    event::String        # detected, found, test_moved, isolated, not_isolated, listed, released
+    event::String        # detected, found, test_moved, isolated, not_isolated, listed, released, contacts_kept,
+                         # kept, waited, expired
     by::Int32            # finder (found), -1 otherwise
     depth::Int
     info::String         # zone (found), contacts found (listed), reason (released), ...
@@ -265,7 +325,9 @@ mutable struct TracingState
     info::Dict{Int32, InfectionInfo}
     probs::Dict{Char, Float64}
     exempt::Set{Char}                     # chars that never fade (recall_exempt)
+    cutoff::Dict{Char, Float64}           # oldest meeting age (days before the list) still looked at (min_find_chance)
     rng::GEMS.Random.Xoshiro
+    extra_rng::GEMS.Random.Xoshiro        # extra contacts only (so :count does not shift the other draws)
     people::Dict{Int32, Traced}
     checks::Vector{CheckRecord}
     steps::Vector{StepRecord}
@@ -275,14 +337,32 @@ mutable struct TracingState
     schedule::Function
     isolate::Function
     release::Function
+    fixed_settings::Function              # p -> [(char, rate, members)] of p's fixed settings (EXTRA CONTACTS)
+    venues_on::Function                   # (p, day) -> [(char, rate, members)] of the venues p went to that day
+    isolated_on::Function                 # (p, day) -> whether p was isolated that day
+    extra_stats::Dict{Symbol, Float64}    # summary counts of the extra contacts
+    queues::Dict{Symbol, Vector{Any}}     # :trace / :test => waiting QueueItems (QUEUES)
+    queue_seq::Int
+    drain_days::Set{Int}                  # days a queue drain is scheduled for
+    last_drain::Int
+    cap_day::Int                          # day the capacity counts are for
+    used::Dict{Symbol, Int}               # capacity used on `cap_day`
+    queue_log::Dict{Int, Vector{Int}}     # day => [isolations done, still waiting, tests done, still waiting]
+    waits::Dict{Symbol, Vector{Float64}}  # :trace / :test => [steps that waited, sum of waits, longest wait, expired]
 end
 
 function TracingState(spec::TracingSpec; schedule = (t, p, k, tok) -> nothing, isolate = (p, t) -> false,
-        release = (p, t) -> nothing)
+        release = (p, t) -> nothing, fixed_settings = p -> (), venues_on = (p, d) -> (), isolated_on = (p, d) -> false)
     spec = _with_seed(spec)
+    spec.extra_contacts in (:off, :count, :on) || error("tracing: extra_contacts must be :off, :count or :on")
+    spec.queue_order in (:depth, :fifo, :recent) || error("tracing: queue_order must be :depth, :fifo or :recent")
     return TracingState(spec, Dict{Int32, Vector{Meeting}}(), Dict{Int32, InfectionInfo}(), find_prob_by_char(spec), exempt_chars(spec),
-        GEMS.Random.Xoshiro(spec.seed), Dict{Int32, Traced}(), CheckRecord[], StepRecord[], Set{Tuple{Int32, Int32}}(), Dict{Int32, Float64}(), 0,
-        schedule, isolate, release)
+        cutoff_by_char(spec), GEMS.Random.Xoshiro(spec.seed), GEMS.Random.Xoshiro(hash((spec.seed, :extra_contacts))),
+        Dict{Int32, Traced}(), CheckRecord[], StepRecord[], Set{Tuple{Int32, Int32}}(), Dict{Int32, Float64}(), 0,
+        schedule, isolate, release, fixed_settings, venues_on, isolated_on,
+        Dict(k => 0.0 for k in (:lists, :logged, :logged_found, :expected, :drawn_found, :new_people, :found_people)),
+        Dict{Symbol, Vector{Any}}(:trace => Any[], :test => Any[]), 0, Set{Int}(), -1, -1, Dict(:trace => 0, :test => 0),
+        Dict{Int, Vector{Int}}(), Dict(:trace => zeros(4), :test => zeros(4)))
 end
 
 # the spec with a seed: its own, or one drawn from the system's random device (the simulation's RNG is not touched)
@@ -295,15 +375,16 @@ end
 
 
 """
-    add_infections!(st, tick, id_a, id_b, symptom_onset, recovery, setting_type)
+    add_infections!(st, tick, id_a, id_b, infectious_onset, symptom_onset, recovery, setting_type)
 
 Adds new infections (from GEMS's infection logger), first infections only (what tests and the truth columns use).
 """
-function add_infections!(st, tick, id_a, id_b, symptom_onset, recovery, setting_type)
+function add_infections!(st, tick, id_a, id_b, infectious_onset, symptom_onset, recovery, setting_type)
     for r in sortperm(collect(zip(tick, id_b)))
         p = Int32(id_b[r])
         haskey(st.info, p) && (st.repeats += 1; continue)
-        i = InfectionInfo(Int16(tick[r]), Int16(symptom_onset[r]), Int16(recovery[r]), Int32(id_a[r]), _char(setting_type[r]))
+        i = InfectionInfo(Int16(tick[r]), Int16(infectious_onset[r]), Int16(symptom_onset[r]), Int16(recovery[r]),
+            Int32(id_a[r]), _char(setting_type[r]))
         st.info[p] = i
     end
     return st
@@ -354,13 +435,15 @@ end
 """
     handle!(st, kind, p, token, t)
 
-Runs one step for person `p` at time `t`: `:detect`, `:isolate` (token = round), `:test` or `:retest` (token).
+Runs one step for person `p` at time `t`: `:detect`, `:isolate` (token = round), `:test` or `:retest` (token),
+`:drain` (the queues of that day; `p` is only a carrier, token = the day it was asked for).
 """
 function handle!(st::TracingState, kind::Symbol, p::Int32, token::Int, t::Float64)
     kind === :detect  && return found!(st, p, Int32(-1), Int16[], 0, t)
     kind === :isolate && return _isolate_step!(st, p, token, t)
     kind === :test    && return _test_step!(st, p, token, t, :test)
     kind === :retest  && return _test_step!(st, p, token, t, :retest)
+    kind === :drain   && return _drain!(st, token, t)
     error("tracing: unknown step $kind")
 end
 
@@ -395,10 +478,12 @@ function found!(st::TracingState, p::Int32, finder::Int32, days::Vector{Int16}, 
         if finder >= 0
             finder in x.active_finders || push!(x.active_finders, finder)
             newest = Int(maximum(days))
-            if newest > x.latest_meeting                # a later meeting: the test moves
+            if newest > x.latest_meeting && _test_at_isolation(st) && x.isolated_round != x.round
+                x.latest_meeting = newest                   # not isolated yet: the test follows the isolation
+            elseif newest > x.latest_meeting            # a later meeting: the test moves
                 x.latest_meeting = newest
                 x.token += 1
-                st.schedule(t + X + Y, p, :test, x.token)
+                _schedule!(st, t + X + Y, p, :test, x.token)
                 st.pending[p] = t + X + Y
                 _step!(st, t, p, "test_moved", finder, x.depth, string(t + X + Y))
             end
@@ -408,7 +493,7 @@ function found!(st::TracingState, p::Int32, finder::Int32, days::Vector{Int16}, 
         end
         # contacts not listed in this round although now allowed (smaller depth, e.g. detected): list them at t + X
         x.depth < st.spec.max_depth && x.listed_round != x.round && x.isolated_round == x.round &&
-            st.schedule(t + X, p, :isolate, x.round)
+            _schedule!(st, t + X, p, :isolate, x.round)
         return nothing
     end
     # a new round: new person, or found after a release
@@ -419,9 +504,11 @@ function found!(st::TracingState, p::Int32, finder::Int32, days::Vector{Int16}, 
     x.detected = finder < 0
     x.latest_meeting = finder >= 0 ? Int(maximum(days)) : day    # detected: meetings before detection do not move the test
     x.token += 1
-    st.schedule(t + X, p, :isolate, x.round)
-    st.schedule(t + X + Y, p, :test, x.token)
-    st.pending[p] = t + X + Y
+    _schedule!(st, t + X, p, :isolate, x.round)
+    if !_test_at_isolation(st)
+        _schedule!(st, t + X + Y, p, :test, x.token)
+        st.pending[p] = t + X + Y
+    end
     return nothing
 end
 
@@ -433,6 +520,10 @@ function _isolate_step!(st::TracingState, p::Int32, round::Int, t::Float64)
         x.isolated_round = round
         complied = st.isolate(p, t)
         _step!(st, t, p, complied ? "isolated" : "not_isolated", Int32(-1), x.depth)
+        if _test_at_isolation(st)                   # the test is timed from the actual isolation
+            _schedule!(st, t + st.spec.test_delay, p, :test, x.token)
+            st.pending[p] = t + st.spec.test_delay
+        end
     end
     x.depth < st.spec.max_depth && x.listed_round != round && _list!(st, p, t)
     return nothing
@@ -447,7 +538,6 @@ function _list!(st::TracingState, p::Int32, t::Float64)
     from = s === nothing ? day - st.spec.no_onset_lookback : s - st.spec.max_incubation
     st.spec.max_lookback === nothing || (from = max(from, day - st.spec.max_lookback))
     to = day - 1
-    h = st.spec.recall_half_life
     in_window = 0
     found = Dict{Int32, Vector{Int16}}()
     ms = get(st.meetings, p, Meeting[])
@@ -455,20 +545,140 @@ function _list!(st::TracingState, p::Int32, t::Float64)
     for k in k0:length(ms)
         m = ms[k]
         m.tick > to && break
+        day - m.tick > get(st.cutoff, m.setting_type, Inf) && continue    # too old to be looked at
         in_window += 1
-        chance = get(st.probs, m.setting_type, 0.0)
-        (h === nothing || m.setting_type in st.exempt) || (chance *= 0.5^((day - m.tick) / h))
+        chance = _list_chance(st, m.setting_type, day - m.tick)
         rand(st.rng) < chance || continue
         ds = get!(Vector{Int16}, found, m.other)
         m.tick in ds || push!(ds, m.tick)
     end
-    _step!(st, t, p, "listed", Int32(-1), x.depth, string(length(found), "/", in_window))
+    info = string(length(found), "/", in_window)
+    if st.spec.extra_contacts !== :off
+        extra, expected = _draw_extra!(st, p, from, to, day, ms, k0)
+        info = _merge_extra!(st, found, extra, expected, in_window, info)
+    end
+    _step!(st, t, p, "listed", Int32(-1), x.depth, info)
     for c in sort!(collect(keys(found)))
         ds = get!(Vector{Int16}, x.found, c)
         foreach(d -> d in ds || push!(ds, d), found[c])
         found!(st, c, p, found[c], x.depth + 1, t)
     end
     return nothing
+end
+
+# the chance that a meeting `age` days before the list is found (setting chance, recall fading)
+function _list_chance(st::TracingState, ch::Char, age::Integer)
+    chance = get(st.probs, ch, 0.0)
+    h = st.spec.recall_half_life
+    (h === nothing || ch in st.exempt) || (chance *= 0.5^(age / h))
+    return chance
+end
+
+###
+### EXTRA CONTACTS
+### GEMS only draws contacts for infectious people, so the log only has meetings where one side was infectious.
+### At listing, for each day d of the window and each setting p was in that day, the found contacts the log
+### cannot have are drawn directly: Poisson(m x rate x chance), chance = the finding chance of a meeting there on d
+### (setting chance and recall fading), m = 2 if p was not infectious on d (p meets others and others meet p),
+### 1 if p was (p's own draws are in the log). Drawing found contacts directly = drawing all meetings and then
+### finding each with `chance` (Poisson thinning), without drawing the many that would not be found.
+### Partners: uniform among the setting's members (venues: that day's guests), p excluded, drawn with
+### replacement; partners isolated on d are dropped (not redrawn, like GEMS). Days p was isolated: household only.
+### A drawn partner p also met in the log on d in the same setting family (`LEVEL_FAMILY`) is dropped: that meeting
+### already had its find draw. Draws come from `extra_rng`, so :count leaves every other draw unchanged.
+### The settings come from the driver: `fixed_settings(p)`, `venues_on(p, d)`, `isolated_on(p, d)`.
+###
+
+# infectious on `day`: from infectiousness onset to recovery
+function _infectious(st::TracingState, p::Int32, day::Integer)
+    i = get(st.info, p, nothing)
+    i === nothing && return false
+    return 0 <= i.infectious <= day && (i.recovery < 0 || day < i.recovery)
+end
+
+# Poisson draw (inversion, in pieces of at most 20 so exp(-lambda) never underflows)
+function _poisson(rng, lambda::Float64)
+    n = 0
+    while lambda > 0
+        l = min(lambda, 20.0)
+        lambda -= l
+        u, k, prob = rand(rng), 0, exp(-l)
+        cdf = prob
+        while u > cdf && k < 1000
+            k += 1
+            prob *= l / k
+            cdf += prob
+        end
+        n += k
+    end
+    return n
+end
+
+_family(ch::Char) = first(get(LEVEL_FAMILY, ch, (ch, 1)))
+_pid(x::Integer) = Int32(x)
+_pid(x) = Int32(GEMS.id(x))
+
+"""
+    _draw_extra!(st, p, from, to, day, ms, k0) -> (found, expected)
+
+The extra found contacts of `p`'s list made on `day` for meeting days `from:to` (`ms` = p's logged meetings, from
+index `k0`): `found` = partner => days, `expected` = how many meetings (found or not) the draw stands for.
+"""
+function _draw_extra!(st::TracingState, p::Int32, from::Integer, to::Integer, day::Integer, ms, k0)
+    logged = Set{Tuple{Int32, Int16, Char}}()
+    for k in k0:length(ms)
+        ms[k].tick > to && break
+        push!(logged, (ms[k].other, ms[k].tick, _family(ms[k].setting_type)))
+    end
+    fixed = st.fixed_settings(p)
+    found = Dict{Int32, Vector{Int16}}()
+    expected = 0.0
+    for d in max(from, 0):to                              # no days before the start
+        own_iso = st.isolated_on(p, d)
+        m = _infectious(st, p, d) ? 1.0 : 2.0
+        for list in (fixed, st.venues_on(p, d)), (ch, rate, members) in list
+            ch == 'h' || !own_iso || continue                # isolated: household only
+            day - d > get(st.cutoff, ch, Inf) && continue    # too old to be looked at
+            chance = _list_chance(st, ch, day - d)
+            (chance > 0 && rate > 0) || continue
+            n = length(members)
+            n > 1 || continue
+            expected += m * rate
+            fam = _family(ch)
+            for _ in 1:_poisson(st.extra_rng, m * rate * chance)
+                q = p
+                while q == p
+                    q = _pid(members[rand(st.extra_rng, 1:n)])
+                end
+                (ch != 'h' && st.isolated_on(q, d)) && continue
+                (q, Int16(d), fam) in logged && continue
+                ds = get!(Vector{Int16}, found, q)
+                Int16(d) in ds || push!(ds, Int16(d))
+            end
+        end
+    end
+    return found, expected
+end
+
+# adds the extra finds to `found` (:on) and to the summary counts; returns the "listed" step info
+function _merge_extra!(st::TracingState, found, extra, expected, in_window, info)
+    s = st.extra_stats
+    new_people = count(q -> !haskey(found, q), keys(extra))
+    s[:lists] += 1
+    s[:logged] += in_window
+    s[:logged_found] += length(found)
+    s[:expected] += expected
+    s[:drawn_found] += sum(length, values(extra); init = 0)
+    s[:new_people] += new_people
+    if st.spec.extra_contacts === :on
+        for (q, ds) in extra
+            fs = get!(Vector{Int16}, found, q)
+            foreach(d -> d in fs || push!(fs, d), ds)
+        end
+        foreach(fs -> sort!(fs), values(found))
+    end
+    s[:found_people] += length(found)
+    return string(info, " extra ", new_people, "/", round(expected, digits = 1))
 end
 
 # a test or retest of `p` at `t`, if it is still the one due
@@ -500,7 +710,7 @@ function _test_step!(st::TracingState, p::Int32, token::Int, t::Float64, kind::S
             _maybe_judge!(st, p, c, t)
         end
         x.token += 1
-        st.schedule(t + st.spec.retest_interval, p, :retest, x.token)
+        _schedule!(st, t + st.spec.retest_interval, p, :retest, x.token)
         st.pending[p] = t + st.spec.retest_interval
     else
         _release!(st, p, t, kind === :retest ? "negative_retest" : "negative")
@@ -544,6 +754,126 @@ end
 
 _cancel_mode(spec) = spec.cancel_on_finder_negative === true ? :all :
     spec.cancel_on_finder_negative === false ? :off : spec.cancel_on_finder_negative
+
+###
+### QUEUES
+### With `trace_capacity` / `test_capacity`, isolation steps (:isolate) and tests (:test, :retest) do not run at their
+### time but join a queue. A drain step on each day with due steps runs as many as the day's capacity allows, in the
+### order `queue_order`; the rest wait for the next day (people waiting for isolation are free, people waiting for a
+### test stay isolated). A step that became void while waiting (person released, test moved) is dropped without
+### using capacity. A step that waited runs at the start of the day it gets its turn ("waited" in steps.csv).
+### A step waiting longer than `max_wait` days is given up ("expired"): the person is released.
+###
+
+struct QueueItem
+    due::Float64
+    p::Int32
+    kind::Symbol
+    token::Int
+    seq::Int
+end
+
+_test_at_isolation(st::TracingState) = st.spec.trace_capacity !== nothing
+_queue_of(kind::Symbol) = kind === :isolate ? :trace : :test
+_capacity(st::TracingState, q::Symbol) = q === :trace ? st.spec.trace_capacity : st.spec.test_capacity
+
+# runs a step at time `t`: straight away if its queue has no capacity limit, else through the queue
+function _schedule!(st::TracingState, t::Float64, p::Int32, kind::Symbol, token::Int)
+    q = _queue_of(kind)
+    _capacity(st, q) === nothing && return st.schedule(t, p, kind, token)
+    push!(st.queues[q], QueueItem(t, p, kind, token, st.queue_seq += 1))
+    _ensure_drain!(st, floor(Int, t), p)
+    return nothing
+end
+
+function _ensure_drain!(st::TracingState, day::Int, p::Int32)
+    day = max(day, st.last_drain + 1)
+    day in st.drain_days && return nothing
+    push!(st.drain_days, day)
+    st.schedule(Float64(day), p, :drain, day)
+    return nothing
+end
+
+# whether a waiting step would still do something
+function _still_due(st::TracingState, it::QueueItem)
+    x = st.people[it.p]
+    it.kind === :isolate || return x.token == it.token
+    return x.round == it.token && x.status !== :released &&
+        (x.isolated_round != it.token || (x.depth < st.spec.max_depth && x.listed_round != it.token))
+end
+
+function _queue_key(st::TracingState, it::QueueItem)
+    o = st.spec.queue_order
+    o === :fifo   && return (0, it.due, it.seq)
+    o === :recent && return (0, -it.due, it.seq)
+    return (st.people[it.p].depth, it.due, it.seq)                  # :depth
+end
+
+# runs the steps due by `t`'s day, up to the day's capacity per queue
+function _drain!(st::TracingState, asked::Int, t::Float64)
+    delete!(st.drain_days, asked)
+    day = floor(Int, t)
+    st.last_drain = max(st.last_drain, day)
+    if st.cap_day != day
+        st.cap_day = day
+        st.used[:trace] = 0; st.used[:test] = 0
+    end
+    log = get!(() -> zeros(Int, 4), st.queue_log, day)
+    for (k, q) in enumerate((:trace, :test))
+        cap = _capacity(st, q)
+        cap === nothing && continue
+        due = [it for it in st.queues[q] if floor(Int, it.due) <= day]
+        isempty(due) && continue
+        filter!(it -> floor(Int, it.due) > day, st.queues[q])          # the due ones are handled below
+        keep = QueueItem[]
+        for it in sort!(due; by = it -> _queue_key(st, it))
+            _still_due(st, it) || continue                              # void: dropped, no capacity used
+            if st.spec.max_wait !== nothing && day - it.due > st.spec.max_wait
+                _expire!(st, q, it, Float64(day))                       # waited too long: given up
+                continue
+            end
+            if st.used[q] >= cap
+                push!(keep, it)
+                continue
+            end
+            st.used[q] += 1
+            log[2k - 1] += 1
+            tr = max(it.due, Float64(day))
+            if tr > it.due
+                w = st.waits[q]
+                w[1] += 1; w[2] += tr - it.due; w[3] = max(w[3], tr - it.due)
+                _step!(st, tr, it.p, "waited", Int32(-1), st.people[it.p].depth, string(q, " ", round(tr - it.due, digits = 2)))
+            end
+            handle!(st, it.kind, it.p, it.token, tr)
+        end
+        append!(st.queues[q], keep)
+        log[2k] = length(keep)
+        isempty(keep) || _ensure_drain!(st, day + 1, first(keep).p)
+    end
+    return nothing
+end
+
+# gives up a queued step: the person is released (an isolation that would only add a contact list is just dropped)
+function _expire!(st::TracingState, q::Symbol, it::QueueItem, t::Float64)
+    x = st.people[it.p]
+    st.waits[q][4] += 1
+    _step!(st, t, it.p, "expired", Int32(-1), x.depth, string(q, " ", round(t - it.due, digits = 2)))
+    it.kind === :isolate && x.isolated_round == it.token && return nothing
+    _release!(st, it.p, t, string("expired_", q))
+    return nothing
+end
+
+"""
+    queue_per_day(st, last_day) -> DataFrame
+
+Per day: isolations (+ lists) done from the queue and still waiting at the end of the day, tests the same
+(zeros without capacity limits).
+"""
+function queue_per_day(st::TracingState, last_day)
+    r = [get(st.queue_log, d, zeros(Int, 4)) for d in 0:last_day]
+    return GEMS.DataFrames.DataFrame(trace_done = getindex.(r, 1), trace_waiting = getindex.(r, 2),
+        tests_done = getindex.(r, 3), tests_waiting = getindex.(r, 4))
+end
 
 ###
 ### WHO INFECTED WHOM
@@ -660,6 +990,11 @@ function trace_results(st::TracingState)
         released = length(rel), infected = count(s -> s.infected, rel),
         kept = count(s -> s.event == "contacts_kept", st.steps),
         kept_own = count(s -> s.event == "kept" && s.info == "own_symptoms", st.steps)))
+    GEMS.DataFrames.metadata!(tr, "queues", (trace_capacity = st.spec.trace_capacity, test_capacity = st.spec.test_capacity,
+        order = st.spec.queue_order, trace = copy(st.waits[:trace]), test = copy(st.waits[:test]),
+        trace_left = count(it -> _still_due(st, it), st.queues[:trace]),
+        test_left = count(it -> _still_due(st, it), st.queues[:test])))
+    GEMS.DataFrames.metadata!(tr, "extra_contacts", (mode = st.spec.extra_contacts, (k => v for (k, v) in st.extra_stats)...))
     return tr, steps_table(st)
 end
 
@@ -742,5 +1077,27 @@ function print_tracing_summary(tr; io = stdout)
         f.mode === :asymptomatic && println(io, "  kept: contacts of negative finders with symptoms: ", f.kept,
             " finders; contacts with symptoms themselves: ", f.kept_own)
     end
-    println(io, "Note: the contact log only holds meetings where one side was infectious (backward tracing looks better than it is).")
+    if "queues" in meta
+        q = GEMS.DataFrames.metadata(tr, "queues")
+        cap(c) = c === nothing ? "unlimited" : string(c, "/day")
+        println(io, "Capacity: tracing ", cap(q.trace_capacity), ", tests ", cap(q.test_capacity),
+            (q.trace_capacity === nothing && q.test_capacity === nothing) ? "" : ", order $(q.order)")
+        for (name, w, left) in (("isolations", q.trace, q.trace_left), ("tests", q.test, q.test_left))
+            w[1] > 0 && println(io, "  ", name, " that waited: ", Int(w[1]), ", mean wait ", round(w[2] / w[1], digits = 2),
+                " days, longest ", round(w[3], digits = 2), " days; still waiting at the end: ", left)
+            w[4] > 0 && println(io, "  ", name, " given up after max_wait (people released): ", Int(w[4]))
+        end
+    end
+    if "extra_contacts" in meta
+        e = GEMS.DataFrames.metadata(tr, "extra_contacts")
+        println(io, "Extra contacts (meetings the log cannot have, drawn at listing): ", e.mode)
+        if e.mode !== :off && e.lists > 0
+            avg(k) = round(k / e.lists, digits = 1)
+            println(io, "  per list: logged meetings ", avg(e.logged), ", expected extra meetings ", avg(e.expected),
+                "; people found from the log ", avg(e.logged_found), ", extra people found ", avg(e.new_people),
+                " (", e.mode === :on ? "used" : "counted only", "), people found in total ", avg(e.found_people))
+        end
+    end
+    extra_on = "extra_contacts" in meta && GEMS.DataFrames.metadata(tr, "extra_contacts").mode === :on
+    extra_on || println(io, "Note: the contact log only holds meetings where one side was infectious (backward tracing looks better than it is).")
 end

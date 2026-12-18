@@ -48,9 +48,9 @@ function write_tracing_summary(path, tr, spec::TracingSpec)
             f == :settings && continue
             println(io, rpad(string(f), 27), getfield(spec, f))
         end
-        println(io, "Finding chance per setting type:")
+        println(io, "Finding chance per setting type (and how far back lists look):")
         for (T, p) in sort(collect(spec.settings), by = x -> string(x[1]))
-            println(io, "  ", rpad(string(nameof(T)), 14), p)
+            println(io, "  ", rpad(string(nameof(T)), 14), rpad(string(p), 6), lookback_days(spec, T))
         end
         println(io, "\n--- Results ---")
         print_tracing_summary(tr; io = io)

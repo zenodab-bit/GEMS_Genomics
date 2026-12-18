@@ -1,6 +1,6 @@
 [Simulation]
 
-    # seed = 1234
+    seed = 1234
     tickunit = 'd'
     GlobalSetting = false
     transmission_prethinning = false
@@ -15,7 +15,7 @@
     [Simulation.StopCriterion]
         type = "TimesUp"
         [Simulation.StopCriterion.parameters]
-            limit = 50
+            limit = 365
 
 [Population]
     n = 100_000

@@ -2,7 +2,7 @@
 
 As of 2026-12-18. Online version: https://claude.ai/artifact/Eqwy6EhWxqUYFpapqbXx5n
 
-GEMS_Genomics runs GEMS 1.5.0 on a Düsseldorf-only population, adds venues whose attendees change every day (nightclubs, shops), and traces contacts after the run without isolating anyone. This is a log in date order: when something changes, a new dated entry is added and older entries stay as they were.
+GEMS_Genomics runs GEMS (now the upcoming activity plans version) on a Düsseldorf-only population, adds venues whose attendees change every day (nightclubs, shops), and traces contacts during the run, with isolation, testing and limited capacities. This is a log in date order: when something changes, a new dated entry is added and older entries stay as they were.
 
 ## Open points
 
@@ -11,6 +11,11 @@ This list is kept up to date; everything below it is the dated log.
 **Pinned (next up)**
 
 1. Class-level action when a pupil tests positive: either close the class, or isolate all classmates by treating them as found by that pupil (same pipeline: isolated, tested, released if negative). Open: trigger (positive test or detection), whether these finds count toward the depth limit, and a separate label for them.
+
+**Unsure, revisit**
+
+1. With a tracing capacity, the test is timed from the actual isolation (isolation plus the test delay), so a waiting isolation also delays the test. The alternative is to keep the test timed from the find, so a long tracing queue could test people before they are isolated.
+2. Steps that became pointless while waiting in a queue (the person was released, or their test was moved) are dropped without using capacity. In reality some of that work might still be done.
 
 **Later**
 
@@ -28,9 +33,10 @@ This list is kept up to date; everything below it is the dated log.
 
 **Known limitations**
 
-1. Meetings between two non-infectious people are not logged, so tracing sees too few negative contacts and underestimates "multiple sources".
-2. Backward tracing (looking for who infected a case) is biased for the same reason: the contact log only holds meetings where one side was infectious.
+1. Meetings between two non-infectious people are not logged, so tracing sees too few negative contacts and underestimates "multiple sources". The extra contacts option (2026-12-18) adds them when it is switched on.
+2. Backward tracing (looking for who infected a case) is biased for the same reason: the contact log only holds meetings where one side was infectious. The extra contacts option addresses this too.
 3. Possible data quirk: the share of Düsseldorf pupils at a school outside the city seems high.
+4. Extra contacts are drawn as an approximation: slightly too many on days a person was not infectious (some drawn partners were infectious and already met them in the log), and settings and members are taken as they are on the day of the list.
 
 ## 2026-12-08: Starting point
 
@@ -224,3 +230,38 @@ A first short run with isolation worked end to end: isolated people caused no in
 **Decision:** the detected case is always shown in the inferred-tree plot, even without a positive test.
 
 **Decision:** a contact who has symptoms themselves is not released by this rule either; they stay isolated until their own test.
+
+## 2026-12-18: Extra contacts for tracing
+
+GEMS only draws contacts for infectious people, so a contact list only holds meetings with people who were infectious at the time. Someone who was never infected seems to have met only infected people. A new option adds the contacts the log cannot have, drawn when the contact list is made.
+
+For each day in the list's window and each place the person was that day (household, school levels, work levels and the venues they actually went to), contacts are drawn at the place's own contact rate: twice the rate on days the person was not infectious (they meet others and others meet them), the rate itself on infectious days (their own contacts are already in the log). Partners are picked at random among the place's members, or that day's guests for a venue. People isolated that day are left out, and on the person's own isolated days only household contacts are drawn.
+
+**Decision:** only the contacts that would be found are drawn: the number drawn already includes the finding chance and recall fading. This gives the same result as drawing every meeting and then finding each one, without drawing the many that would not be found. As a consequence the drawn contacts belong to one list only and are not kept as meetings, so a drawn meeting between two people can appear in one person's list and not in the other's.
+
+**Decision:** a drawn partner who already met the person in the log on that day, in the same kind of place, is dropped: that meeting already had its chance to be found. Places with a finding chance of zero (the municipality) get no draws.
+
+**Decision:** the option has three settings: off; count only, where the extra contacts are drawn and reported in the tracing summary but the list uses the log only, so every outcome stays the same as off; and on, where they are added to the list. The extra draws use their own random stream, which is what keeps count only identical to off.
+
+## 2026-12-18: Automatic lookback limit and tracing config layout
+
+**Decision:** contact lists stop looking back on their own once a meeting would almost never be found. A new user parameter sets the smallest finding chance still worth looking at: a meeting whose chance (setting chance with recall fading) is below it is skipped, both in the log and in the extra contacts. Each setting type therefore has its own lookback, shorter for low finding chances and fast fading, and settings whose chance is below the threshold are never looked at. Settings that never fade (households) are limited only by the hard cutoff, which still applies on top of everything. The tracing summary now shows how far back lists look for each setting type. Switched off, everything behaves as before.
+
+The tracing config file was reorganised into groups in the order of the pipeline: starting cases, pipeline timing, who is found, how far back lists look, tests, judging who infected whom, and random draws. The plot settings moved to the end. No values changed.
+
+## 2026-12-18: Limited tracing and testing capacity
+
+Tracing and testing can now have a limited capacity per day, both user parameters: how many people can be isolated and have their contact list made, and how many tests (retests included) can be done. Without limits, everything runs as before. Steps beyond the day's capacity wait in a queue for the next day. People waiting to be isolated stay free, which is the real cost of an overloaded tracing team. People waiting for a test stay isolated.
+
+**Decision:** retests share the test capacity with first tests, and the capacities are fixed numbers set by the user.
+
+**Decision:** who goes first when a queue is longer than the capacity is an option: detected cases first and then by distance from the detected case (the default), first come first served, or the most recently found first.
+
+**Decision (unsure, revisit):** with a tracing capacity, the test is timed from the actual isolation instead of from the find, so a delay in isolation also delays the test. While someone waits to be isolated, being found again does not move their test, because no test is set yet.
+
+**Decision (unsure, revisit):** steps that became pointless while waiting (the person was released, or their test was moved) are dropped without using capacity.
+
+The step log records how long each step waited, the isolation table has daily counts of steps done and still waiting, and the tracing summary shows the mean and longest wait and how many were still waiting at the end.
+
+**Decision:** a step that has waited in a queue longer than a set number of days (a user parameter, off by default) is given up: the person is released from the pipeline (and from isolation if they were waiting for a test). An isolation that would only add a contact list for someone already isolated is simply dropped. A first run with low capacities showed the tracing queue growing without end and people being isolated weeks after they were found; health offices did drop old cases when overloaded. The summary counts the steps given up.
+
