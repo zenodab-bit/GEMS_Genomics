@@ -100,19 +100,20 @@ end
 ###
 
 """
-    save_run(sim, contacts; seed = "not set", dir = new_results_dir())
+    save_run(sim, contacts; seed_drawn = false, dir = new_results_dir())
 
 Writes the run into a new results folder (`new_results_dir`): `infections.csv` and `run_info.csv` (last tick,
-start date, population size, seed), plus `contacts.csv` if
+start date, population size, the seed GEMS used and `seed_drawn`: whether GEMS drew it because config.toml has
+none), plus `contacts.csv` if
 `contacts` is a ContactLog (contacts.jl; for analysis only, `nothing` skips it). Returns the folder.
 """
-function save_run(sim, contacts; seed = "not set", dir = new_results_dir())
+function save_run(sim, contacts; seed_drawn = false, dir = new_results_dir())
     mkpath(dir)
     GEMS.CSV.write(joinpath(dir, "infections.csv"), infections(sim))
     contacts === nothing || GEMS.CSV.write(joinpath(dir, "contacts.csv"), contact_table(contacts))
     GEMS.CSV.write(joinpath(dir, "run_info.csv"),
         GEMS.DataFrames.DataFrame(end_tick = [Int(tick(sim))], startdate = [sim.startdate],
-            popsize = [length(individuals(population(sim)))], seed = [string(seed)],
+            popsize = [length(individuals(population(sim)))], seed = [GEMS.seed(sim)], seed_drawn = [seed_drawn],
             prethinning = [sim.prethinning], contacts_saved = [contacts !== nothing]))
     return dir
 end

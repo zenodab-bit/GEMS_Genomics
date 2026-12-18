@@ -24,6 +24,7 @@ This list is kept up to date; everything below it is the dated log.
 8. Maybe: a run-info folder, and a comparison of runs with and without venues.
 9. Decide what to do with the old GEMS 1.5 folder (GEMS_Genomics) after the January GEMS release.
 10. A finding chance that falls with each generation of a chain (today only the hard depth limit).
+11. People with symptoms in the tracing pipeline (discussed, kept as it is for now). Options: (a) treat detected cases as confirmed, without a first test; (b) time the test of people with symptoms from their symptoms (from onset, or a set number of days after symptoms end) instead of from isolation, and move it when symptoms start while waiting; (c) treat anyone with symptoms as a probable case: no test, contacts traced as for a positive, isolated until symptoms end plus a set number of days. Today everyone is tested the same way, and a detected case may test negative if it has already recovered. Caveat for (c): in the model symptoms always mean infection, so a diagnosis from symptoms would be too accurate unless symptoms from other illnesses are added.
 
 **Known limitations**
 
@@ -215,3 +216,11 @@ A first short run with isolation worked end to end: isolated people caused no in
 **Decision:** whether a person follows isolation is now set at the start of the run instead of the first time they are asked. Every person gets a random number at setup, stored on the person, and complies if it is below the compliance chance (one chance shared by everyone). With the same seed the same people are the compliant ones in every run, so raising the chance only adds people, which keeps comparisons clean.
 
 **Decision:** people forget older contacts. The chance to find a meeting now halves every set number of days (the recall half-life, a user parameter) of the meeting's age on the day the contact list is made. Household meetings never fade. A hard cutoff (also a user parameter) stops contact lists from reaching further back and lets older meetings be dropped from memory. Fading with chain generations is left to the existing depth limit for now.
+
+**Decision:** every run records its seed. When the GEMS config sets no seed, GEMS draws one; that seed is now saved in the run info and the run summary, marked as drawn, so any run can be repeated by putting it in the config. The tracer's own seed works the same way: if left unset, one is drawn and shown in the tracing summary. Runs made before this change cannot be repeated.
+
+**Decision:** the release of contacts when their finder tests negative now applies only if the finder had no symptoms by the time of the test. A finder with symptoms may test negative because the infection is already over or not yet detectable, so their contacts stay isolated until their own tests clear them. The same check applies at every step down the cascade. The old behaviour (always release) and switching it off remain as options.
+
+**Decision:** the detected case is always shown in the inferred-tree plot, even without a positive test.
+
+**Decision:** a contact who has symptoms themselves is not released by this rule either; they stay isolated until their own test.

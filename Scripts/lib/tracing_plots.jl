@@ -125,18 +125,23 @@ end
 ###
 
 """
-    finds_by_finder(steps) -> Dict{Int32, Vector{Int}}
+    finds_by_finder(steps) -> (finds, detected)
 
-Row numbers of the "found" steps (steps.csv) per finder.
+`finds`: row numbers of the "found" steps (steps.csv) per finder. `detected`: time each detected case was detected.
 """
 function finds_by_finder(steps)
-    ix = Dict{Int32, Vector{Int}}()
+    finds = Dict{Int32, Vector{Int}}()
+    detected = Dict{Int32, Float64}()
     for i in 1:GEMS.DataFrames.nrow(steps)
-        steps.event[i] == "found" || continue
-        f = Int32(steps.by[i])
-        f >= 0 && push!(get!(Vector{Int}, ix, f), i)
+        ev = steps.event[i]
+        if ev == "found"
+            f = Int32(steps.by[i])
+            f >= 0 && push!(get!(Vector{Int}, finds, f), i)
+        elseif ev == "detected"
+            get!(detected, Int32(steps.person[i]), steps.time[i])
+        end
     end
-    return ix
+    return (finds = finds, detected = detected)
 end
 
 """
@@ -146,22 +151,26 @@ Everyone the lists of the trace started by detected case `root` found, up to `ma
 (shortest path from `root`), `finders` (people of this trace who found them: several = joint find), `neg_at` (empty,
 kept for the plot code), `time` (when this trace first found them; root: when detected) and `positive` (ever tested
 positive). Everyone found is followed (lists are made before the test), except people of the trace who were detected
-themselves (restart): their trace has its own plot.
+themselves (restart): their trace has its own plot. Only finds made after the finder joined this trace count (root:
+from its detection): finds from an earlier round, when the finder belonged to another trace, are left out.
 """
 function trace_members(root, tr, steps, ix, rowof; max_depth)
     members = Dict{Int32, Any}()
     r0 = rowof[root]
-    members[root] = (depth = 0, finders = Int32[], neg_at = Dict{Int32, Float64}(), time = tr.first_found[r0], positive = tr.positive[r0])
+    t0 = get(ix.detected, root, tr.first_found[r0])
+    members[root] = (depth = 0, finders = Int32[], neg_at = Dict{Int32, Float64}(), time = t0, positive = tr.positive[r0])
     queue = [root]
     while !isempty(queue)
         f = popfirst!(queue)
         d = members[f].depth
         d < max_depth || continue
         (f == root || !tr.own_trace[rowof[f]]) || continue          # restarts: own plot
-        for i in get(ix, f, Int[])
+        entered = members[f].time
+        for i in get(ix.finds, f, Int[])
+            t = steps.time[i]
+            t < entered && continue                                   # earlier round, another trace
             q = Int32(steps.person[i])
             q == root && continue
-            t = steps.time[i]
             if haskey(members, q)
                 m = members[q]
                 f in m.finders || push!(m.finders, f)
@@ -314,13 +323,14 @@ Grey lines ("Found by"): who found whom in this trace (several for joint finds).
 Coloured arrows ("Linked by tracing"): the inferred infector (green correct, red wrong).
 Dashed black arrows: the true infector, where tracing did not link it and it is in the plot.
 Positives carry letters (`labels`), A = the detected case; the key is written by `write_trace_labels`.
-With `inferred = true`: positives only, rows ordered by the inferred infection tree (`inferred_order`), no "Found by" lines.
+With `inferred = true`: positives only (plus the detected case, always shown), rows ordered by the inferred infection tree (`inferred_order`), no "Found by" lines.
 """
 function plot_trace(path, tr, root, members, startdate; inferred = false, labels = true)
     rowof = Dict(id => i for (i, id) in enumerate(tr.id))
     names = trace_labels(root, members)
     rows = inferred ? inferred_order([q for q in trace_order(root, members) if members[q].positive], tr) :
                       trace_order(root, members)
+    inferred && !members[root].positive && pushfirst!(rows, root)      # the detected case is always shown
     y = Dict(id => length(rows) - k + 1 for (k, id) in enumerate(rows))       # first person on top
     x(id) = members[id].time
     npos = count(q -> members[q].positive, rows)

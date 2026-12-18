@@ -16,8 +16,10 @@
 #    `retest_interval` days until negative.
 # 4. Found again while waiting for the test: only a meeting LATER than the latest known one moves the test
 #    (to refind + X + Y). Every finder is recorded (the first is `positive_by`, the others joint finds).
-# 5. If P's first test is negative and `cancel_on_finder_negative` is on, the people found only through P are
-#    released too (and so on down their lists).
+# 5. If P's first test is negative, the people found only through P are released too (and so on down their
+#    lists), depending on `cancel_on_finder_negative`: :all always, :asymptomatic only if P had no symptom onset
+#    by the test (with symptoms P's contacts stay until their own test) and only contacts without symptoms
+#    themselves, :off never.
 # 6. Who infected whom, judged once when the second of a found pair has tested positive: each person gets an
 #    infection window from their symptom onset [S - max_incubation, S - min_incubation] and/or their first
 #    positive test [T - max_infection_days, T] (both: the overlap). "A infected B" fits if a meeting lies in B's
@@ -48,13 +50,17 @@ All user decisions for contact tracing (see the pipeline above).
 - `test_lag`: days after infection before a test can be positive (until then an infected person tests as not
   infected); the "truly infected" output columns ignore it
 - `sensitivity`, `specificity`: of every test
-- `cancel_on_finder_negative`: release the people found only through someone whose first test is negative
+- `cancel_on_finder_negative`: release the people found only through someone whose first test is negative:
+  :all, :asymptomatic (only if that person had no symptom onset by the test, and only contacts without symptom
+  onset themselves; same rules down the cascade), :off.
+  true/false = :all/:off
 - `recall_half_life`: recall fades: a meeting `age` days before the contact list keeps 0.5^(age / this) of its
   finding chance (nothing = no fading)
 - `recall_exempt`: setting types that never fade (leaf types, e.g. Household)
 - `max_lookback`: hard cutoff: contact lists never go back more than this many days, and older meetings are
   dropped from memory (nothing = no cutoff)
-- `seed`: seed of tracing's own RNG; never touches the simulation
+- `seed`: seed of tracing's own RNG; never touches the simulation. `nothing`: drawn at random (and shown in
+  tracing_summary.txt, so the run can be repeated)
 """
 Base.@kwdef struct TracingSpec
     settings::Dict{DataType, Float64}
@@ -72,11 +78,11 @@ Base.@kwdef struct TracingSpec
     test_lag::Float64 = 0.0
     sensitivity::Float64 = 1.0
     specificity::Float64 = 1.0
-    cancel_on_finder_negative::Bool = true
+    cancel_on_finder_negative::Union{Bool, Symbol} = :asymptomatic
     recall_half_life::Union{Nothing, Float64} = nothing
     recall_exempt::Vector{DataType} = DataType[Household]
     max_lookback::Union{Nothing, Int} = nothing
-    seed::Int = 1
+    seed::Union{Nothing, Int} = nothing
 end
 
 ###
@@ -271,10 +277,21 @@ mutable struct TracingState
     release::Function
 end
 
-TracingState(spec::TracingSpec; schedule = (t, p, k, tok) -> nothing, isolate = (p, t) -> false, release = (p, t) -> nothing) =
-    TracingState(spec, Dict{Int32, Vector{Meeting}}(), Dict{Int32, InfectionInfo}(), find_prob_by_char(spec), exempt_chars(spec),
+function TracingState(spec::TracingSpec; schedule = (t, p, k, tok) -> nothing, isolate = (p, t) -> false,
+        release = (p, t) -> nothing)
+    spec = _with_seed(spec)
+    return TracingState(spec, Dict{Int32, Vector{Meeting}}(), Dict{Int32, InfectionInfo}(), find_prob_by_char(spec), exempt_chars(spec),
         GEMS.Random.Xoshiro(spec.seed), Dict{Int32, Traced}(), CheckRecord[], StepRecord[], Set{Tuple{Int32, Int32}}(), Dict{Int32, Float64}(), 0,
         schedule, isolate, release)
+end
+
+# the spec with a seed: its own, or one drawn from the system's random device (the simulation's RNG is not touched)
+function _with_seed(spec::TracingSpec)
+    spec.seed === nothing || return spec
+    s = rand(GEMS.Random.RandomDevice(), 1:10^9)
+    println("Tracing seed: ", s, " (drawn; set seed = ", s, " in tracing_config.jl to repeat)")
+    return TracingSpec(; (f => getfield(spec, f) for f in fieldnames(TracingSpec))..., seed = s)
+end
 
 
 """
@@ -487,7 +504,7 @@ function _test_step!(st::TracingState, p::Int32, token::Int, t::Float64, kind::S
         st.pending[p] = t + st.spec.retest_interval
     else
         _release!(st, p, t, kind === :retest ? "negative_retest" : "negative")
-        kind === :test && st.spec.cancel_on_finder_negative && _cascade!(st, p, t)
+        kind === :test && _cascade!(st, p, t)
     end
     return nothing
 end
@@ -504,16 +521,29 @@ end
 
 # `f` tested negative: the people found only through `f` (and still waiting) are released, and so on down
 function _cascade!(st::TracingState, f::Int32, t::Float64)
+    mode = _cancel_mode(st.spec)
+    mode === :off && return nothing
+    if mode === :asymptomatic && _known_onset(st, f, floor(Int, t)) !== nothing
+        _step!(st, t, f, "contacts_kept", Int32(-1), st.people[f].depth, "symptoms")
+        return nothing
+    end
     for c in sort!(collect(keys(st.people[f].found)))
         y = st.people[c]
         y.status === :waiting || continue
         filter!(!=(f), y.active_finders)
         (isempty(y.active_finders) && !y.detected) || continue
+        if mode === :asymptomatic && _known_onset(st, c, floor(Int, t)) !== nothing
+            _step!(st, t, c, "kept", Int32(f), y.depth, "own_symptoms")      # waits for their own test
+            continue
+        end
         _release!(st, c, t, "finder_negative")
         _cascade!(st, c, t)
     end
     return nothing
 end
+
+_cancel_mode(spec) = spec.cancel_on_finder_negative === true ? :all :
+    spec.cancel_on_finder_negative === false ? :off : spec.cancel_on_finder_negative
 
 ###
 ### WHO INFECTED WHOM
@@ -626,8 +656,10 @@ function trace_results(st::TracingState)
         false_neg = count(c -> c.result == "negative" && c.infected, tests),
         true_neg  = count(c -> c.result == "negative" && !c.infected, tests)))
     rel = [s for s in st.steps if s.event == "released" && s.info == "finder_negative"]
-    GEMS.DataFrames.metadata!(tr, "finder_negative", (on = st.spec.cancel_on_finder_negative,
-        released = length(rel), infected = count(s -> s.infected, rel)))
+    GEMS.DataFrames.metadata!(tr, "finder_negative", (mode = _cancel_mode(st.spec),
+        released = length(rel), infected = count(s -> s.infected, rel),
+        kept = count(s -> s.event == "contacts_kept", st.steps),
+        kept_own = count(s -> s.event == "kept" && s.info == "own_symptoms", st.steps)))
     return tr, steps_table(st)
 end
 
@@ -705,8 +737,10 @@ function print_tracing_summary(tr; io = stdout)
     end
     if "finder_negative" in meta
         f = GEMS.DataFrames.metadata(tr, "finder_negative")
-        println(io, "Release when the finder tests negative (cancel_on_finder_negative): ", f.on ? "ON" : "off")
-        f.on && println(io, "  released because their finder tested negative: ", f.released, " (", f.infected, " truly infected)")
+        println(io, "Release when the finder tests negative (cancel_on_finder_negative): ", f.mode)
+        f.mode === :off || println(io, "  released because their finder tested negative: ", f.released, " (", f.infected, " truly infected)")
+        f.mode === :asymptomatic && println(io, "  kept: contacts of negative finders with symptoms: ", f.kept,
+            " finders; contacts with symptoms themselves: ", f.kept_own)
     end
     println(io, "Note: the contact log only holds meetings where one side was infectious (backward tracing looks better than it is).")
 end

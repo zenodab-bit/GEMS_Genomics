@@ -2,7 +2,8 @@
 #
 #   julia Scripts/simulation.jl
 #
-# Run length, start date and seed come from config.toml ([Simulation] seed, StopCriterion limit).
+# Run length, start date and seed come from config.toml ([Simulation] seed, StopCriterion limit). Without a seed,
+# GEMS draws one; it is saved in run_info.csv and summary.txt.
 # Venue decisions: venues_config.jl. Venue machinery: lib/venues.jl.
 # Every contact of every infectious person is logged (lib/contacts.jl); needs transmission_prethinning = false.
 # Contact tracing (decisions in tracing_config.jl, pipeline in lib/tracing.jl) runs during the run if TRACING_ON,
@@ -69,14 +70,16 @@ println("\nAttendees per day (start date $(sim.startdate)):")
 print_attendance_log(attendance_log)
 
 # save the run (infections, run info; contacts.csv if SAVE_CONTACTS)
-seed = get(get(GEMS.TOML.parsefile(CONFIG), "Simulation", Dict()), "seed", "not set in config")
-results_dir = save_run(sim, SAVE_CONTACTS ? contact_log : nothing; seed = seed)
+# seed: from config.toml, or drawn by GEMS if it has none (recorded either way, so every run can be repeated)
+seed_drawn = !haskey(get(GEMS.TOML.parsefile(CONFIG), "Simulation", Dict()), "seed")
+run_seed = string(GEMS.seed(sim), seed_drawn ? " (drawn by GEMS; set it in config.toml to repeat the run)" : "")
+results_dir = save_run(sim, SAVE_CONTACTS ? contact_log : nothing; seed_drawn = seed_drawn)
 println("\nSaved to ", results_dir)
 lap!(times, "results and saving")
 
 # report: summary.txt, epidemic_overview.png, cases_by_setting.png
 write_report(results_dir; inf = inf, visits = visits, popsize = length(individuals(population(sim))),
-    startdate = sim.startdate, end_tick = Int(tick(sim)), seed = seed)
+    startdate = sim.startdate, end_tick = Int(tick(sim)), seed = run_seed)
 lap!(times, "report")
 
 # tracing results in <run>/trace: traced.csv, steps.csv, isolation.csv, tracing_summary.txt and plots

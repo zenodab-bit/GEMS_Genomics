@@ -38,8 +38,9 @@ TRACING = TracingSpec(
     test_lag           = 0.0,    # days after infection before a test can be positive
     sensitivity        = 1.0,    # chance that an infected person tests positive
     specificity        = 1.0,    # chance that a non-infected person tests negative
-    # IMPACTFUL: when someone's first test is negative, release the people found only through them
-    cancel_on_finder_negative = true,
+    # IMPACTFUL: when someone's first test is negative, release the people found only through them:
+    # :all, :asymptomatic (only if they had no symptoms by the test), :off
+    cancel_on_finder_negative = :asymptomatic,
     recall_half_life   = 7.0,    # recall fades: a meeting's finding chance halves every this many days (nothing = off)
     recall_exempt      = [Household],  # setting types that never fade
     max_lookback       = 28,     # hard cutoff: contact lists never go back further (older meetings dropped)
