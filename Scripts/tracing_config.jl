@@ -35,6 +35,7 @@ TRACING = TracingSpec(
     max_depth          = 3,      # steps from a detected case (people at max_depth are tested but not listed)
     detect_prob        = 1.0,    # placeholder start: chance that a symptomatic case is found
     detect_delay       = 2.0,    # placeholder start: days from symptom onset to being found
+    test_lag           = 0.0,    # days after infection before a test can be positive
     sensitivity        = 1.0,    # chance that an infected person tests positive
     specificity        = 1.0,    # chance that a non-infected person tests negative
     # IMPACTFUL: when someone's first test is negative, release the people found only through them

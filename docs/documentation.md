@@ -8,22 +8,17 @@ GEMS_Genomics runs GEMS 1.5.0 on a Düsseldorf-only population, adds venues whos
 
 This list is kept up to date; everything below it is the dated log.
 
-**Pinned (next up)**
-
-1. Same-day meetings on several setting levels: the same two people meeting in, for example, office and workplace on one day count as several meetings and get extra chances to be found. Decide whether to merge them into one meeting per pair and day.
-
 **Later**
 
 1. A real way to find starting cases, including testing people without symptoms, instead of the current placeholder.
-2. Tests that cannot detect an infection right after it starts, and sensitivity that depends on the stage of the infection.
-3. An option to wait before releasing people who tested negative (an infection caught very recently may not show yet).
-4. Isolation that also stops household contacts.
-5. A binary output format instead of CSV, if files get too big.
-6. Several seeds per scenario; until then, isolation on and off can only be compared with a fixed seed.
-7. Venues that open on specific dates instead of the same weekly pattern.
-8. Extra report outputs: venue attendance per day, infections that follow from venue infections, number of people each case infects, top venues, attack rate by age.
-9. Maybe: a run-info folder, and a comparison of runs with and without venues.
-10. Decide what to do with the old GEMS 1.5 folder (GEMS_Genomics) after the January GEMS release.
+2. An option to wait before releasing people who tested negative (an infection caught very recently may not show yet).
+3. Isolation that also stops household contacts.
+4. A binary output format instead of CSV, if files get too big.
+5. Several seeds per scenario; until then, isolation on and off can only be compared with a fixed seed.
+6. Venues that open on specific dates instead of the same weekly pattern.
+7. Extra report outputs: venue attendance per day, infections that follow from venue infections, number of people each case infects, top venues, attack rate by age.
+8. Maybe: a run-info folder, and a comparison of runs with and without venues.
+9. Decide what to do with the old GEMS 1.5 folder (GEMS_Genomics) after the January GEMS release.
 
 **Known limitations**
 
@@ -205,3 +200,9 @@ The scripts were reorganised: one entry script with switches for tracing, saving
 **Decision:** a venue type is now declared in one place, the venue config file: one line gives its name and its letter in the infection log, next to the settings for who goes and when. All venue types share the same set of fields (name, popularity, capacity, location), written once in the venue machinery instead of copied per type.
 
 A first short run with isolation worked end to end: isolated people caused no infections outside their households.
+
+**Decision:** people who test negative are not retested, and test sensitivity does not depend on the stage of the infection. The delay between isolation and test is meant to be chosen so that the test falls when the infection should be detectable, which makes retesting negatives unnecessary. A stage-dependent sensitivity is more detail than the current goals need.
+
+**Decision:** the same two people meeting on one day at several levels of one place (for example office and department, or class and school) now count as one meeting, kept at the most specific level they share, so they get one chance to be found. These levels are one place seen at different detail, not separate places. Meetings in different kinds of places on the same day (household, school, work, each venue type) still count separately.
+
+**Decision:** tests can only be positive a set number of days after infection (a user parameter, zero by default). Before that, an infected person tests as not infected. The "truly infected" columns in the outputs are unchanged.

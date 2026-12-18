@@ -10,8 +10,8 @@
 #    meetings from P's symptom onset - `max_incubation` to yesterday if P has a known onset, else the last
 #    `no_onset_lookback` days. Each meeting is found with its setting type's chance. Everyone found starts at 1,
 #    up to `max_depth` steps from a detected case.
-# 3. `test_delay` (Y) days after isolation P is tested ("currently infected": from infection to recovery, with
-#    `sensitivity` and `specificity`). Negative: released. Positive: stays isolated, retested every
+# 3. `test_delay` (Y) days after isolation P is tested ("currently infected": from infection + `test_lag` to
+#    recovery, with `sensitivity` and `specificity`). Negative: released. Positive: stays isolated, retested every
 #    `retest_interval` days until negative.
 # 4. Found again while waiting for the test: only a meeting LATER than the latest known one moves the test
 #    (to refind + X + Y). Every finder is recorded (the first is `positive_by`, the others joint finds).
@@ -44,6 +44,8 @@ All user decisions for contact tracing (see the pipeline above).
 - `max_depth`: steps from a detected case; people at max_depth are isolated and tested, but not listed
 - `detect_prob`, `detect_delay`: placeholder start: a symptomatic case is found with `detect_prob`,
   `detect_delay` days after symptom onset
+- `test_lag`: days after infection before a test can be positive (until then an infected person tests as not
+  infected); the "truly infected" output columns ignore it
 - `sensitivity`, `specificity`: of every test
 - `cancel_on_finder_negative`: release the people found only through someone whose first test is negative
 - `max_lookback`: days of meetings kept (nothing = all; set to save memory in long runs)
@@ -62,6 +64,7 @@ Base.@kwdef struct TracingSpec
     max_depth::Int = 3
     detect_prob::Float64 = 1.0
     detect_delay::Float64 = 2.0
+    test_lag::Float64 = 0.0
     sensitivity::Float64 = 1.0
     specificity::Float64 = 1.0
     cancel_on_finder_negative::Bool = true
@@ -88,15 +91,25 @@ end
 """
     add_meetings!(st, tick, a, b, setting_type, setting_id)
 
-Adds logged contacts to the meetings per person, without direction or infection flag. A pair met twice in the
-same setting on the same tick counts once. Add them day by day in tick order (each person's meetings stay sorted).
+Adds logged contacts to the meetings per person, without direction or infection flag. A pair counts once per
+tick and setting family (`LEVEL_FAMILY`): meeting in an office and its department on one day is one meeting, kept at
+the most specific level the pair shares (one find draw). Different families (household, school, work, each venue
+type) stay separate meetings. Add them day by day in tick order (each person's meetings stay sorted).
 """
 function add_meetings!(st, tick, a, b, setting_type, setting_id)
-    rows = [(Int16(tick[k]), min(Int32(a[k]), Int32(b[k])), max(Int32(a[k]), Int32(b[k])), _char(setting_type[k]),
-             Int32(setting_id[k])) for k in eachindex(tick)]
-    unique!(sort!(rows))
+    best = Dict{Tuple{Int16, Int32, Int32, Char}, Tuple{Int, Char, Int32}}()
+    for k in eachindex(tick)
+        x, y = Int32(a[k]), Int32(b[k])
+        x == y && continue
+        ch = _char(setting_type[k])
+        fam, rank = get(LEVEL_FAMILY, ch, (ch, 1))
+        key = (Int16(tick[k]), min(x, y), max(x, y), fam)
+        cand = (rank, ch, Int32(setting_id[k]))
+        old = get(best, key, nothing)
+        (old === nothing || cand < old) && (best[key] = cand)
+    end
+    rows = sort!([(t, p, q, ch, sid) for ((t, p, q, _), (_, ch, sid)) in best])
     for (t, p, q, ch, sid) in rows
-        p == q && continue
         push!(get!(Vector{Meeting}, st.meetings, p), Meeting(t, q, ch, sid))
         push!(get!(Vector{Meeting}, st.meetings, q), Meeting(t, p, ch, sid))
     end
@@ -117,6 +130,12 @@ function prune_meetings!(st, day::Integer)
     filter!(kv -> !isempty(kv.second), st.meetings)
     return st
 end
+
+# log char => (family, level): levels of one family are one place seen at different detail (1 = most specific).
+# Other chars (household, municipality, venue types) are their own family.
+const LEVEL_FAMILY = Dict{Char, Tuple{Char, Int}}(
+    'c' => ('c', 1), 'y' => ('c', 2), 's' => ('c', 3), 'x' => ('c', 4),   # SchoolClass < SchoolYear < School < SchoolComplex
+    'o' => ('o', 1), 'd' => ('o', 2), 'w' => ('o', 3), 'p' => ('o', 4))   # Office < Department < Workplace < WorkplaceSite
 
 _char(c::Char) = c
 _char(c::AbstractString) = only(c)
@@ -424,7 +443,8 @@ function _test_step!(st::TracingState, p::Int32, token::Int, t::Float64, kind::S
     delete!(st.pending, p)
     day = floor(Int, t)
     infected = _infected(st, p, day)
-    chance = infected ? st.spec.sensitivity : 1 - st.spec.specificity
+    detectable = infected && st.info[p].tick + st.spec.test_lag <= t
+    chance = detectable ? st.spec.sensitivity : 1 - st.spec.specificity
     positive = chance >= 1 ? true : chance <= 0 ? false : rand(st.rng) < chance
     x.tests += 1
     isnan(x.first_test) && (x.first_test = t)
