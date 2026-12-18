@@ -1,4 +1,4 @@
-# Contact tracing decisions, used by simulation.jl. Include after lib/tracing.jl and venue_types.jl
+# Contact tracing decisions, used by simulation.jl. Include after lib/tracing.jl and venues_config.jl
 # (needs TracingSpec, NightClub, Shop). The pipeline is explained at the top of lib/tracing.jl.
 
 # which traces get a plot (tracing_chain_<k>.png and tracing_tree_<k>.png)

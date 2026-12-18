@@ -1,7 +1,6 @@
 # Run report: plots and a readable summary of one simulation run.
 #
-# Called at the end of simulation.jl. Works only from tables (infections, venue visits), so
-# report_run.jl can redraw it from a saved results folder (load_run).
+# Called at the end of simulation.jl, from the run's tables in memory (infections, venue visits).
 #
 # Writes into the results folder:
 # - summary.txt              run info, global metrics, infections by setting, venue table (also printed)
@@ -243,12 +242,17 @@ end
 
 # === Plots ===
 
-# x axis label, e.g. "Day (0 = Monday; Sundays in red)"
-day_label(startdate) = "Day (0 = $(GEMS.Dates.dayname(startdate)); Sundays in red)"
+# runs up to this many days get every day labelled; longer runs only the Sundays (in red)
+const SHORT_RUN_DAYS = 31
 
-# x axis ticks on Sundays only, labelled in red; light minor ticks for the other days.
-# Runs without a Sunday keep the default ticks.
+# x axis label, e.g. "Day (0 = Monday; Sundays in red)"
+day_label(startdate, last_day) = last_day <= SHORT_RUN_DAYS ? "Day (0 = $(GEMS.Dates.dayname(startdate)))" :
+    "Day (0 = $(GEMS.Dates.dayname(startdate)); Sundays in red)"
+
+# x axis ticks: every day on short runs (SHORT_RUN_DAYS); otherwise Sundays only, labelled in red, with light
+# minor ticks for the other days. Runs without a Sunday keep the default ticks.
 function sunday_ticks!(p, startdate, last_day)
+    last_day <= SHORT_RUN_DAYS && return P.plot!(p; xticks = 0:last_day)
     sundays = [t for t in 0:last_day if GEMS.Dates.dayofweek(startdate + GEMS.Dates.Day(t)) == 7]
     isempty(sundays) && return p
     P.plot!(p; xticks = (sundays, string.(sundays)), xtickfontcolor = :red,
@@ -299,7 +303,7 @@ function plot_overview(path, daily, R, cutoff, startdate)
     P.hline!(p3, [1.0]; color = :black, linestyle = :dash, label = "R = 1")
     P.plot!(p3, days, R; color = LINE_COLOR, linewidth = 2, label = "")
 
-    p = P.plot(p1, p2, p3; layout = (3, 1), size = (1200, 1300), xlabel = day_label(startdate),
+    p = P.plot(p1, p2, p3; layout = (3, 1), size = (1200, 1300), xlabel = day_label(startdate, last_day),
         PLOT_STYLE...)
     P.savefig(p, path)
 end
@@ -339,34 +343,15 @@ function plot_cases_by_setting(path, inf, last_day, startdate, venue_types)
     venues = [s for s in order if s in venue_types]
     if isempty(venues)
         p = P.plot(panel("Infections by setting", order); size = (1300, 600),
-            xlabel = day_label(startdate), legend = :topleft, PLOT_STYLE...)
+            xlabel = day_label(startdate, last_day), legend = :topleft, PLOT_STYLE...)
     else
         # legends inside, so both panels keep the same width and their x axes line up
         p = P.plot(panel("Infections by setting", order),
                    panel("Venues only", venues; weekend_label = "");
-            layout = (2, 1), size = (1300, 1100), xlabel = day_label(startdate),
+            layout = (2, 1), size = (1300, 1100), xlabel = day_label(startdate, last_day),
             legend = :topleft, PLOT_STYLE...)
     end
     P.savefig(p, path)
-end
-
-# === Saved runs ===
-
-"""
-    load_run(dir)
-
-Reads what `save_run` (runs.jl) wrote into `dir`: the infections table, venue visits and
-run info (end tick, start date, and population size and seed if saved). Returns a NamedTuple
-with the keyword arguments of `write_report`.
-"""
-function load_run(dir)
-    inf = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "infections.csv")))
-    inf.setting_type = [first(string(c)) for c in inf.setting_type]     # CSV reads chars as strings
-    info = GEMS.DataFrames.DataFrame(GEMS.CSV.File(joinpath(dir, "run_info.csv")))
-    col(name, default) = name in names(info) ? info[1, name] : default
-    return (inf = inf, visits = load_visits(joinpath(dir, "venue_visits.csv")),
-        popsize = col("popsize", missing), startdate = GEMS.Dates.Date(string(info[1, "startdate"])),
-        end_tick = Int(info[1, "end_tick"]), seed = string(col("seed", "not saved")))
 end
 
 # === Run everything ===

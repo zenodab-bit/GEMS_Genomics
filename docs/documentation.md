@@ -1,6 +1,6 @@
 # GEMS Genomics documentation
 
-As of 2026-12-11. Online version: https://claude.ai/artifact/Eqwy6EhWxqUYFpapqbXx5n
+As of 2026-12-18. Online version: https://claude.ai/artifact/Eqwy6EhWxqUYFpapqbXx5n
 
 GEMS_Genomics runs GEMS 1.5.0 on a Düsseldorf-only population, adds venues whose attendees change every day (nightclubs, shops), and traces contacts after the run without isolating anyone. This is a log in date order: when something changes, a new dated entry is added and older entries stay as they were.
 
@@ -10,28 +10,26 @@ This list is kept up to date; everything below it is the dated log.
 
 **Pinned (next up)**
 
-1. Plots of the tracing results.
-2. Same-day meetings on several setting levels: the same two people meeting in, for example, office and workplace on one day count as several meetings and get extra chances to be found. Decide whether to merge them into one meeting per pair and day.
-3. Imperfect tests: add sensitivity and specificity to the tracing tests.
-
-**Under discussion**
-
-1. Record in the traced output how each person was found (which meeting or setting led to them).
+1. Same-day meetings on several setting levels: the same two people meeting in, for example, office and workplace on one day count as several meetings and get extra chances to be found. Decide whether to merge them into one meeting per pair and day.
 
 **Later**
 
 1. A real way to find starting cases, including testing people without symptoms, instead of the current placeholder.
-2. Live tracing inside the simulation, with interventions such as isolation or quarantine.
-3. A binary output format instead of CSV, if files get too big.
-4. Venues that open on specific dates instead of the same weekly pattern.
-5. Extra report outputs: venue attendance per day, infections that follow from venue infections, number of people each case infects, top venues, attack rate by age.
-6. Maybe: a checks file, a run-info folder, and a comparison of runs with and without venues.
-7. Decide what to do with the old GEMS 1.5 folder (GEMS_Genomics) after the January GEMS release.
+2. Tests that cannot detect an infection right after it starts, and sensitivity that depends on the stage of the infection.
+3. An option to wait before releasing people who tested negative (an infection caught very recently may not show yet).
+4. Isolation that also stops household contacts.
+5. A binary output format instead of CSV, if files get too big.
+6. Several seeds per scenario; until then, isolation on and off can only be compared with a fixed seed.
+7. Venues that open on specific dates instead of the same weekly pattern.
+8. Extra report outputs: venue attendance per day, infections that follow from venue infections, number of people each case infects, top venues, attack rate by age.
+9. Maybe: a run-info folder, and a comparison of runs with and without venues.
+10. Decide what to do with the old GEMS 1.5 folder (GEMS_Genomics) after the January GEMS release.
 
 **Known limitations**
 
 1. Meetings between two non-infectious people are not logged, so tracing sees too few negative contacts and underestimates "multiple sources".
-2. Possible data quirk: the share of Düsseldorf pupils at a school outside the city seems high.
+2. Backward tracing (looking for who infected a case) is biased for the same reason: the contact log only holds meetings where one side was infectious.
+3. Possible data quirk: the share of Düsseldorf pupils at a school outside the city seems high.
 
 ## 2026-12-08: Starting point
 
@@ -157,3 +155,53 @@ Every contact an infectious person makes during the run is saved: who met whom, 
 1. The log only contains meetings where one side was infectious, so tracing sees too few negative contacts, and "multiple sources" is underestimated.
 2. Open: if the same two people meet in several setting levels on the same day, this counts as several meetings and gives extra chances to be found. These may be merged later.
 
+## 2026-12-14: Tracing plots and test log
+
+Tracing now writes a short text summary and a set of plots: outcomes by tracing depth, a day-by-day timeline, and chain diagrams that show who was found through whom.
+
+**Decision:** one chain plot per detected case. It shows everyone that case's trace tested, down to the maximum depth, with negatives in grey. A person tested by two traces on the same day belongs fully to both.
+
+Every test is now saved in its own table: when, who, who led to them, and the result. Each traced person also records which meeting led to them being found.
+
+## 2026-12-17: Tracing moves inside the simulation
+
+Tracing now runs live, day by day inside the simulation, instead of on a saved run afterwards. A first check gave identical results in both modes on the same run.
+
+**Decision:** drop tracing after the run. With isolation, tracing changes the epidemic, so it can only run live. The separate tracing script is gone; tracing settings sit in one shared config file.
+
+**Decision:** tests can now be imperfect, with a sensitivity and a specificity set by the user. Detected cases are tested too, so a false negative starts no trace. All tests check whether a person is infected at that moment.
+
+Each run now gets its own results folder named by date, time and an animal name, so runs are easy to tell apart. Runs also save how long each phase took.
+
+## 2026-12-17: Isolation
+
+Tracing can now isolate people. Isolation uses GEMS's own quarantine (people stay home and only meet their household), and every step is a GEMS event, so it runs in the normal GEMS order of each day.
+
+**Decision:** build isolation on GEMS's own intervention system (triggers, strategies and measures) instead of a separate scheduler. A case is detected through GEMS's symptom trigger, which starts a strategy whose measure makes the detection draw and starts tracing. Every later step (isolate, list contacts, test, release) is put on the GEMS event queue as a measure for its day. Our own tracer still decides who is found and how links are judged; only quarantine itself is set directly on the person.
+
+How a person moves through it:
+
+1. **Found**: a detected case, or a contact found by tracing.
+2. **Isolated** after a delay, and their contacts are listed at that moment, which starts the same pipeline for them.
+3. **Tested** after a further delay. Negative: released at once. Positive: stays isolated and is retested at a set interval until negative.
+
+**Decisions:**
+
+1. Delays are set in days, can be fractions, and are rounded to whole simulation days.
+2. If a person is found again before their test, the test only moves if the new meeting is more recent than the one already known.
+3. If a finder tests negative, the contacts found only through them are released too; this cascades.
+4. Whether a person follows isolation is drawn once per person. People who do not comply are still listed, tested and traced.
+5. Venues skip people in isolation when they fill up each day.
+6. Every step (found, isolated, listed, tested, released, cancelled) is saved in one step log, together with whether the person was really infected.
+
+**Decision: who infected whom.** Each person gets a window in which they were probably infected: from their symptom onset (between the shortest and longest incubation before it) and/or from a positive test (up to the longest infection before it), using both when both exist. A link between two people who met is accepted in the direction where a meeting falls in the infectee's window and the infector's window starts earlier. If only one direction fits, it is decided; if neither fits, there is no link; if both fit, the person who got sick first is taken as the infector, marked as a guess. Each link records how it was decided. Links are judged once.
+
+## 2026-12-18: Scripts cleanup and first isolation run
+
+The scripts were reorganised: one entry script with switches for tracing, saving contacts and isolation; config files for venues and tracing; the machinery in a library folder. The report is written at the end of each run from memory instead of being read back from files, and the venue visit table is no longer saved.
+
+**Decision:** the test table is no longer saved either. Nothing used it: the test counts in the tracing summary are computed during the run, and each traced person's tests are already in the traced table.
+
+**Decision:** a venue type is now declared in one place, the venue config file: one line gives its name and its letter in the infection log, next to the settings for who goes and when. All venue types share the same set of fields (name, popularity, capacity, location), written once in the venue machinery instead of copied per type.
+
+A first short run with isolation worked end to end: isolated people caused no infections outside their households.

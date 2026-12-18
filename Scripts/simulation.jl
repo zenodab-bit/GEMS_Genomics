@@ -15,9 +15,8 @@ import Pkg; Pkg.activate(@__DIR__)
 using GEMS
 
 include("lib/runs.jl")                         # results folders, save_run, timings
-include("venue_types.jl")                      # NightClub, Shop structs
 include("lib/venues.jl")
-include("venues_config.jl")
+include("venues_config.jl")                    # venue types (NightClub, Shop) and who goes
 include("lib/contacts.jl")                     # contact log
 include("lib/report.jl")                       # write_report: summary.txt and plots
 include("lib/tracing.jl")
@@ -69,18 +68,18 @@ end
 println("\nAttendees per day (start date $(sim.startdate)):")
 print_attendance_log(attendance_log)
 
-# save the run (infections, venue visits, run info; contacts.csv if SAVE_CONTACTS)
+# save the run (infections, run info; contacts.csv if SAVE_CONTACTS)
 seed = get(get(GEMS.TOML.parsefile(CONFIG), "Simulation", Dict()), "seed", "not set in config")
-results_dir = save_run(sim, visits, SAVE_CONTACTS ? contact_log : nothing; seed = seed)
+results_dir = save_run(sim, SAVE_CONTACTS ? contact_log : nothing; seed = seed)
 println("\nSaved to ", results_dir)
 lap!(times, "results and saving")
 
-# report: summary.txt, epidemic_overview.png, cases_by_setting.png (redraw later: julia Scripts/report_run.jl)
+# report: summary.txt, epidemic_overview.png, cases_by_setting.png
 write_report(results_dir; inf = inf, visits = visits, popsize = length(individuals(population(sim))),
     startdate = sim.startdate, end_tick = Int(tick(sim)), seed = seed)
 lap!(times, "report")
 
-# tracing results in <run>/trace: traced.csv, checks.csv, steps.csv, isolation.csv, tracing_summary.txt and plots
+# tracing results in <run>/trace: traced.csv, steps.csv, isolation.csv, tracing_summary.txt and plots
 TRACING_ON && write_live_tracing(results_dir, live; inf = inf, plots = PLOTS)
 TRACING_ON && lap!(times, "tracing output and plots")
 

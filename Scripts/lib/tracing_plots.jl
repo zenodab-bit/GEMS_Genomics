@@ -101,7 +101,7 @@ function plot_tracing_timeline(path, tr, inf, startdate, last_day)
     P.plot!(p, days, tested; linecolor = hexcolor("#999999"), linewidth = 2, label = "Found for the first time")
     P.plot!(p, days, found; linecolor = hexcolor("#009E73"), linewidth = 2, label = "Positives found")
     P.plot!(p, days, detected; linecolor = hexcolor("#D55E00"), linewidth = 2, linestyle = :dash, label = "Detected cases (chain starts)")
-    p = P.plot(p; size = (1200, 700), xlabel = day_label(startdate), PLOT_STYLE...)
+    p = P.plot(p; size = (1200, 700), xlabel = day_label(startdate, last_day), PLOT_STYLE...)
     P.savefig(p, path)
 end
 
@@ -116,7 +116,7 @@ function plot_isolation(path, iso, startdate, last_day)
     add_weekends!(p, startdate, last_day)
     sunday_ticks!(p, startdate, last_day)
     P.plot!(p, iso.day, iso.isolated; linecolor = hexcolor(LINE_COLOR), linewidth = 2, label = "")
-    p = P.plot(p; size = (1200, 700), xlabel = day_label(startdate), PLOT_STYLE...)
+    p = P.plot(p; size = (1200, 700), xlabel = day_label(startdate, last_day), PLOT_STYLE...)
     P.savefig(p, path)
 end
 

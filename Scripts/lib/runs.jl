@@ -1,7 +1,6 @@
-# Results folders in Scripts/results: names `yyMMdd-HHmm_<animal>` (e.g. 261217-1353_otter) and finding them;
+# Results folders in Scripts/results: names `yyMMdd-HHmm_<animal>` (e.g. 261217-1353_otter);
 # saving a run (save_run); wall time per phase of a script (PhaseTimes, timings.csv) and progress lines (stamp).
-# Every run gets an animal no other folder uses, so the animal alone names the run (RUN_FOLDER = "otter").
-# Older folders named like 2026-12-17_133019 still work by full name; sorting by name keeps the newest last.
+# Every run gets an animal no other folder uses, so the animal alone names the run.
 
 const RESULTS_ROOT = normpath(joinpath(@__DIR__, "..", "results"))
 
@@ -47,37 +46,6 @@ function new_results_dir()
         isdir(dir) || return dir
     end
     error("no free results folder name for $ts")
-end
-
-"""
-    newest_results_dir() -> String
-
-The newest folder in Scripts/results (last by name).
-"""
-function newest_results_dir()
-    dirs = results_dirs()
-    isempty(dirs) && error("no saved runs in $RESULTS_ROOT; run simulation.jl first")
-    return last(sort(dirs))
-end
-
-"""
-    find_results_dir(name) -> String
-
-`""` = the newest run; a full path; a folder name in Scripts/results; or just the animal (e.g. "otter").
-Stops with an error if nothing or more than one folder matches.
-"""
-function find_results_dir(name::AbstractString)
-    isempty(name) && return newest_results_dir()
-    if isabspath(name)
-        isdir(name) || error("run folder not found: $name")
-        return name
-    end
-    dir = joinpath(RESULTS_ROOT, name)
-    isdir(dir) && return dir
-    hits = [d for d in results_dirs() if run_animal(d) == name]
-    isempty(hits) && error("no results folder named $name or ending in _$name in $RESULTS_ROOT")
-    length(hits) > 1 && error("several results folders end in _$name: $(join(basename.(hits), ", ")); use the full name")
-    return hits[1]
 end
 
 ###
@@ -128,21 +96,20 @@ function stamp(msg)
 end
 
 ###
-### SAVING A RUN (needs venues.jl, and contacts.jl if contacts are saved)
+### SAVING A RUN (needs contacts.jl if contacts are saved)
 ###
 
 """
-    save_run(sim, visits, contacts; seed = "not set", dir = new_results_dir())
+    save_run(sim, contacts; seed = "not set", dir = new_results_dir())
 
-Writes what report_run.jl needs into a new results folder (`new_results_dir`): `infections.csv`,
-`venue_visits.csv` and `run_info.csv` (last tick, start date, population size, seed), plus `contacts.csv` if
+Writes the run into a new results folder (`new_results_dir`): `infections.csv` and `run_info.csv` (last tick,
+start date, population size, seed), plus `contacts.csv` if
 `contacts` is a ContactLog (contacts.jl; for analysis only, `nothing` skips it). Returns the folder.
 """
-function save_run(sim, visits, contacts; seed = "not set", dir = new_results_dir())
+function save_run(sim, contacts; seed = "not set", dir = new_results_dir())
     mkpath(dir)
     GEMS.CSV.write(joinpath(dir, "infections.csv"), infections(sim))
     contacts === nothing || GEMS.CSV.write(joinpath(dir, "contacts.csv"), contact_table(contacts))
-    save_visits(joinpath(dir, "venue_visits.csv"), visits)
     GEMS.CSV.write(joinpath(dir, "run_info.csv"),
         GEMS.DataFrames.DataFrame(end_tick = [Int(tick(sim))], startdate = [sim.startdate],
             popsize = [length(individuals(population(sim)))], seed = [string(seed)],

@@ -1,9 +1,51 @@
 # Machinery for temporary venues (NightClub, Shop, ...).
 # Users decide WHICH venues exist and WHO goes in venues_config.jl (and the CSV files in
 # Scripts/inputs/venues/); this file does the work and should rarely need changes. Everything here
-# loops over the specs, so a new venue type only needs a new VenueSpec (plus its struct in venue_types.jl).
+# loops over the specs, so a new venue type only needs an @venue_type line and a VenueSpec in venues_config.jl.
 
 const WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+###
+### VENUE TYPES
+###
+
+"""
+Supertype for venues that have different people each day (filled and emptied by this file).
+"""
+abstract type TemporarySetting <: Geolocated end
+
+"""
+    @venue_type Name char "description"
+
+Defines the venue setting type `Name <: TemporarySetting` and registers `char` as its log char in the infections
+table (built-in chars h m s w g c x y d o p are taken). Used in venues_config.jl, one line per venue type.
+
+GEMS accepts any mutable struct <: IndividualSetting with a keyword constructor and the fields id, individuals,
+contact_sampling_method, ags, isopen and deceased (GEMS docs, "Custom Setting Types"). The other fields are ours,
+filled from the venue CSV files (`venue_rows`). A field added here goes to every venue type.
+"""
+macro venue_type(name, char, description)
+    esc(quote
+        Base.@kwdef mutable struct $name <: TemporarySetting
+            # required by GEMS (written by GEMS, don't set them yourself except id)
+            id::Int32
+            individuals::Vector{Individual} = Individual[]
+            contact_sampling_method::ContactSamplingMethod = ContactparameterSampling(contactparameter = 0.0)
+            ags::AGS = AGS()
+            isopen::Bool = true
+            deceased::Int32 = 0
+            scale_bound::Float32 = 1.0      # allows member scales above 1
+            # ours
+            name::String = ""
+            popularity::Float64 = 1.0       # relative chance of a goer picking this venue
+            capacity::Int = typemax(Int)    # max visitors per day
+            lat::Float32 = NaN
+            lon::Float32 = NaN
+        end
+        @doc $description $name
+        register_setting_type!($name; char = $char)
+    end)
+end
 
 """
     VenueSpec
@@ -48,7 +90,7 @@ Run-time data of one venue type, built once by `create_venues!`.
 - `pool`: everyone who might ever attend (attendance > 0)
 - `prob`: per pool member, the attendance probability on a fully open day (age and sex)
 
-Per-venue data (name, popularity, capacity, location) lives in the venue structs (venue_types.jl).
+Per-venue data (name, popularity, capacity, location) lives in the venue structs (@venue_type).
 """
 struct VenueState
     pool::Vector{Individual}
@@ -71,25 +113,6 @@ end
 VenueVisits() = VenueVisits(Int16[], Symbol[], Int32[], Int32[])
 
 Base.length(v::VenueVisits) = length(v.tick)
-
-"""
-    save_visits(path, visits)
-
-Writes the visits as a CSV file with columns `tick, type, venue_id, person_id`.
-"""
-save_visits(path, v::VenueVisits) = GEMS.CSV.write(path,
-    GEMS.DataFrames.DataFrame(tick = v.tick, type = v.type, venue_id = v.venue_id, person_id = v.person_id))
-
-"""
-    load_visits(path)
-
-Reads visits written by `save_visits`.
-"""
-function load_visits(path)
-    df = GEMS.DataFrames.DataFrame(GEMS.CSV.File(path))
-    GEMS.DataFrames.nrow(df) == 0 && return VenueVisits()
-    return VenueVisits(Int16.(df.tick), Symbol.(df.type), Int32.(df.venue_id), Int32.(df.person_id))
-end
 
 # value of a CSV cell, or `default` if the column is absent or the cell is empty
 _cell(row, col::Symbol, default) =
@@ -260,7 +283,7 @@ end
 
 All venue work before `run!(sim)`: creates the venues of every enabled spec, fills them for the first tick, prints a
 summary and installs the daily refill. Draws use GEMS's own RNG (one seed in config.toml for everything).
-`attendance_log`: attendees per day and type; `visits`: who went where (report, venue_visits.csv).
+`attendance_log`: attendees per day and type; `visits`: who went where (venue table in the report).
 """
 function setup_venues!(sim, specs)
     rng = GEMS.rng(sim)

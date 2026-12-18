@@ -562,10 +562,10 @@ end
 ###
 
 """
-    trace_results(st) -> (traced, checks, steps)
+    trace_results(st) -> (traced, steps)
 
-`checks`: one row per test (`time`, `person`, `finder` (first active finder, -1 if none), `kind` test/retest,
-`result`, `infected`: truly infected then). `steps`: every pipeline step (steps.csv).
+`steps`: every pipeline step (steps.csv). The tests themselves are kept in memory only (`st.checks`), for the test
+counts in the summary.
 `traced`: one row per person reached:
 
 - `id`, `found_via` (detected / traced, first time), `found_by` (first finder ever, -1 if detected),
@@ -590,12 +590,8 @@ function trace_results(st::TracingState)
     rel = [s for s in st.steps if s.event == "released" && s.info == "finder_negative"]
     GEMS.DataFrames.metadata!(tr, "finder_negative", (on = st.spec.cancel_on_finder_negative,
         released = length(rel), infected = count(s -> s.infected, rel)))
-    return tr, checks_table(st), steps_table(st)
+    return tr, steps_table(st)
 end
-
-checks_table(st::TracingState) = GEMS.DataFrames.DataFrame(
-    time = getfield.(st.checks, :time), person = getfield.(st.checks, :person), finder = getfield.(st.checks, :finder),
-    kind = getfield.(st.checks, :kind), result = getfield.(st.checks, :result), infected = getfield.(st.checks, :infected))
 
 steps_table(st::TracingState) = GEMS.DataFrames.DataFrame(
     time = getfield.(st.steps, :time), person = getfield.(st.steps, :person), event = getfield.(st.steps, :event),

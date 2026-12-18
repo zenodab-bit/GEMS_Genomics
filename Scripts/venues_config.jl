@@ -1,6 +1,11 @@
 # User decisions: which venue types exist, how many, and who goes.
-# One VenueSpec per venue type; set enabled = false to switch one off.
+# A venue type = one @venue_type line (its setting type and log char) + one VenueSpec; set enabled = false to switch
+# one off.
 # Fields are explained in venues.jl (VenueSpec). Individual venues: CSV files in Scripts/inputs/venues/.
+
+# venue types: name, log char in the infections table (h m s w g c x y d o p are taken), description
+@venue_type NightClub 'n' "A night club. Members are tonight's guests; refilled every day."
+@venue_type Shop      'k' "A shop. Members are today's customers; refilled every day."
 
 #                    Mon  Tue  Wed  Thu  Fri  Sat  Sun
 const CLUB_DAYS  = (0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.0)

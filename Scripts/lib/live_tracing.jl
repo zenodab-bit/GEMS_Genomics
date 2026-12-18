@@ -99,31 +99,30 @@ function live_trace_day!(lt::LiveTracing, sim)
 end
 
 """
-    finish_live_tracing(lt) -> (traced, checks, steps, isolation)
+    finish_live_tracing(lt) -> (traced, steps, isolation)
 
 The tracing tables after `run!(sim)`, plus `isolation`: people in isolation per day (day, isolated).
 """
 function finish_live_tracing(lt::LiveTracing)
-    tr, checks, steps = trace_results(lt.st)
+    tr, steps = trace_results(lt.st)
     last_day = Int(tick(lt.sim)) - 1
     iso = isolation_per_day(lt, last_day)
     GEMS.DataFrames.metadata!(tr, "isolation", isolation_summary(lt, last_day))
-    return tr, checks, steps, iso
+    return tr, steps, iso
 end
 
 """
     write_live_tracing(results_dir, lt; inf, plots) -> String
 
-After `run!(sim)`: writes the tracing tables (traced.csv, checks.csv, steps.csv, isolation.csv), prints the
+After `run!(sim)`: writes the tracing tables (traced.csv, steps.csv, isolation.csv), prints the
 summaries and writes tracing_summary.txt and the plots (tracing_plots.jl) into `<results_dir>/trace`.
 `inf` = infections(sim), `plots` = PLOTS from tracing_config.jl. Returns the trace folder.
 """
 function write_live_tracing(results_dir, lt::LiveTracing; inf, plots)
     dir = joinpath(results_dir, "trace")
     mkpath(dir)
-    traced, checks, steps, iso = finish_live_tracing(lt)
+    traced, steps, iso = finish_live_tracing(lt)
     GEMS.CSV.write(joinpath(dir, "traced.csv"), traced)
-    GEMS.CSV.write(joinpath(dir, "checks.csv"), checks)
     GEMS.CSV.write(joinpath(dir, "steps.csv"), steps)
     GEMS.CSV.write(joinpath(dir, "isolation.csv"), iso)
     print_tracing_summary(traced)
