@@ -8,7 +8,8 @@
 #    placeholder start) or named by someone's contact list.
 # 2. `find_delay` (X) days later P is isolated (household only; see ISOLATION) and P's contact list is made:
 #    meetings from P's symptom onset - `max_incubation` to yesterday if P has a known onset, else the last
-#    `no_onset_lookback` days. Each meeting is found with its setting type's chance. Everyone found starts at 1,
+#    `no_onset_lookback` days (never more than `max_lookback` days). Each meeting is found with its setting type's
+#    chance, halved every `recall_half_life` days of the meeting's age (except `recall_exempt` types). Everyone found starts at 1,
 #    up to `max_depth` steps from a detected case.
 # 3. `test_delay` (Y) days after isolation P is tested ("currently infected": from infection + `test_lag` to
 #    recovery, with `sensitivity` and `specificity`). Negative: released. Positive: stays isolated, retested every
@@ -48,7 +49,11 @@ All user decisions for contact tracing (see the pipeline above).
   infected); the "truly infected" output columns ignore it
 - `sensitivity`, `specificity`: of every test
 - `cancel_on_finder_negative`: release the people found only through someone whose first test is negative
-- `max_lookback`: days of meetings kept (nothing = all; set to save memory in long runs)
+- `recall_half_life`: recall fades: a meeting `age` days before the contact list keeps 0.5^(age / this) of its
+  finding chance (nothing = no fading)
+- `recall_exempt`: setting types that never fade (leaf types, e.g. Household)
+- `max_lookback`: hard cutoff: contact lists never go back more than this many days, and older meetings are
+  dropped from memory (nothing = no cutoff)
 - `seed`: seed of tracing's own RNG; never touches the simulation
 """
 Base.@kwdef struct TracingSpec
@@ -68,6 +73,8 @@ Base.@kwdef struct TracingSpec
     sensitivity::Float64 = 1.0
     specificity::Float64 = 1.0
     cancel_on_finder_negative::Bool = true
+    recall_half_life::Union{Nothing, Float64} = nothing
+    recall_exempt::Vector{DataType} = DataType[Household]
     max_lookback::Union{Nothing, Int} = nothing
     seed::Int = 1
 end
@@ -168,6 +175,10 @@ function find_prob_by_char(spec::TracingSpec)
     return probs
 end
 
+# log chars whose meetings never fade (`recall_exempt`, container levels follow their leaf type)
+exempt_chars(spec::TracingSpec) =
+    Set(ch for (T, ch) in merge(BUILTIN_TYPE_CHARS, GEMS.SETTING_TYPE_CHARS) if _leaf(T) in spec.recall_exempt)
+
 ###
 ### TRACING STATE
 ###
@@ -247,6 +258,7 @@ mutable struct TracingState
     meetings::Dict{Int32, Vector{Meeting}}
     info::Dict{Int32, InfectionInfo}
     probs::Dict{Char, Float64}
+    exempt::Set{Char}                     # chars that never fade (recall_exempt)
     rng::GEMS.Random.Xoshiro
     people::Dict{Int32, Traced}
     checks::Vector{CheckRecord}
@@ -260,7 +272,7 @@ mutable struct TracingState
 end
 
 TracingState(spec::TracingSpec; schedule = (t, p, k, tok) -> nothing, isolate = (p, t) -> false, release = (p, t) -> nothing) =
-    TracingState(spec, Dict{Int32, Vector{Meeting}}(), Dict{Int32, InfectionInfo}(), find_prob_by_char(spec),
+    TracingState(spec, Dict{Int32, Vector{Meeting}}(), Dict{Int32, InfectionInfo}(), find_prob_by_char(spec), exempt_chars(spec),
         GEMS.Random.Xoshiro(spec.seed), Dict{Int32, Traced}(), CheckRecord[], StepRecord[], Set{Tuple{Int32, Int32}}(), Dict{Int32, Float64}(), 0,
         schedule, isolate, release)
 
@@ -416,18 +428,24 @@ function _list!(st::TracingState, p::Int32, t::Float64)
     day = floor(Int, t)
     s = _known_onset(st, p, day)
     from = s === nothing ? day - st.spec.no_onset_lookback : s - st.spec.max_incubation
+    st.spec.max_lookback === nothing || (from = max(from, day - st.spec.max_lookback))
     to = day - 1
+    h = st.spec.recall_half_life
+    in_window = 0
     found = Dict{Int32, Vector{Int16}}()
     ms = get(st.meetings, p, Meeting[])
     k0 = searchsortedfirst(ms, Meeting(Int16(from), 0, ' ', 0); by = m -> m.tick)
     for k in k0:length(ms)
         m = ms[k]
         m.tick > to && break
-        rand(st.rng) < get(st.probs, m.setting_type, 0.0) || continue
+        in_window += 1
+        chance = get(st.probs, m.setting_type, 0.0)
+        (h === nothing || m.setting_type in st.exempt) || (chance *= 0.5^((day - m.tick) / h))
+        rand(st.rng) < chance || continue
         ds = get!(Vector{Int16}, found, m.other)
         m.tick in ds || push!(ds, m.tick)
     end
-    _step!(st, t, p, "listed", Int32(-1), x.depth, string(length(found)))
+    _step!(st, t, p, "listed", Int32(-1), x.depth, string(length(found), "/", in_window))
     for c in sort!(collect(keys(found)))
         ds = get!(Vector{Int16}, x.found, c)
         foreach(d -> d in ds || push!(ds, d), found[c])

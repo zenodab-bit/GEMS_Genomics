@@ -40,6 +40,8 @@ TRACING = TracingSpec(
     specificity        = 1.0,    # chance that a non-infected person tests negative
     # IMPACTFUL: when someone's first test is negative, release the people found only through them
     cancel_on_finder_negative = true,
-    max_lookback       = nothing, # days of meetings kept (nothing = whole run; a number saves memory)
+    recall_half_life   = 7.0,    # recall fades: a meeting's finding chance halves every this many days (nothing = off)
+    recall_exempt      = [Household],  # setting types that never fade
+    max_lookback       = 28,     # hard cutoff: contact lists never go back further (older meetings dropped)
     seed               = 1,      # tracing's own random draws; never touch the simulation
 )

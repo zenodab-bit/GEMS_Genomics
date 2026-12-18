@@ -8,6 +8,10 @@ GEMS_Genomics runs GEMS 1.5.0 on a Düsseldorf-only population, adds venues whos
 
 This list is kept up to date; everything below it is the dated log.
 
+**Pinned (next up)**
+
+1. Class-level action when a pupil tests positive: either close the class, or isolate all classmates by treating them as found by that pupil (same pipeline: isolated, tested, released if negative). Open: trigger (positive test or detection), whether these finds count toward the depth limit, and a separate label for them.
+
 **Later**
 
 1. A real way to find starting cases, including testing people without symptoms, instead of the current placeholder.
@@ -19,6 +23,7 @@ This list is kept up to date; everything below it is the dated log.
 7. Extra report outputs: venue attendance per day, infections that follow from venue infections, number of people each case infects, top venues, attack rate by age.
 8. Maybe: a run-info folder, and a comparison of runs with and without venues.
 9. Decide what to do with the old GEMS 1.5 folder (GEMS_Genomics) after the January GEMS release.
+10. A finding chance that falls with each generation of a chain (today only the hard depth limit).
 
 **Known limitations**
 
@@ -208,3 +213,5 @@ A first short run with isolation worked end to end: isolated people caused no in
 **Decision:** tests can only be positive a set number of days after infection (a user parameter, zero by default). Before that, an infected person tests as not infected. The "truly infected" columns in the outputs are unchanged.
 
 **Decision:** whether a person follows isolation is now set at the start of the run instead of the first time they are asked. Every person gets a random number at setup, stored on the person, and complies if it is below the compliance chance (one chance shared by everyone). With the same seed the same people are the compliant ones in every run, so raising the chance only adds people, which keeps comparisons clean.
+
+**Decision:** people forget older contacts. The chance to find a meeting now halves every set number of days (the recall half-life, a user parameter) of the meeting's age on the day the contact list is made. Household meetings never fade. A hard cutoff (also a user parameter) stops contact lists from reaching further back and lets older meetings be dropped from memory. Fading with chain generations is left to the existing depth limit for now.
